@@ -24,6 +24,8 @@ jobs:
       repos: ${{ steps.mirror.outputs.repos || '{"plugin-interface":"supertokens/supertokens-plugin-interface","postgresql":"supertokens/supertokens-postgresql-plugin"}' }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: supertokens/get-core-dependencies-action@main
         id: result
         if: github.repository != 'supertokens/supertokens-core-security'
@@ -55,6 +57,7 @@ jobs:
       - name: Checkout supertokens-root
         uses: actions/checkout@v5
         with:
+          persist-credentials: false
           repository: supertokens/supertokens-root
           path: supertokens-root
           ref: master
@@ -180,6 +183,7 @@ jobs:
       - name: Checkout supertokens-root
         uses: actions/checkout@v5
         with:
+          persist-credentials: false
           repository: supertokens/supertokens-root
           path: supertokens-root
           ref: master
@@ -187,6 +191,7 @@ jobs:
       - name: Checkout supertokens-core
         uses: actions/checkout@v5
         with:
+          persist-credentials: false
           path: supertokens-root/supertokens-core
 
       - name: Checkout supertokens-plugin-interface
@@ -282,6 +287,8 @@ jobs:
       tag: ${{ steps.set_tag.outputs.TAG }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
