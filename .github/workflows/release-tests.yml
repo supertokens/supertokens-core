@@ -23,7 +23,7 @@ jobs:
       branches: ${{ steps.mirror.outputs.branches || steps.result.outputs.branches }}
       repos: ${{ steps.mirror.outputs.repos || '{"plugin-interface":"supertokens/supertokens-plugin-interface","postgresql":"supertokens/supertokens-postgresql-plugin"}' }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5.1.0
         with:
           persist-credentials: false
       - uses: supertokens/get-core-dependencies-action@main
@@ -49,13 +49,13 @@ jobs:
       deps_changed: ${{ steps.check.outputs.changed }}
     steps:
       - name: Set up JDK 21.0.7
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v5.7.0
         with:
           java-version: 21.0.7
           distribution: zulu
 
       - name: Checkout supertokens-root
-        uses: actions/checkout@v5
+        uses: actions/checkout@v5.1.0
         with:
           persist-credentials: false
           repository: supertokens/supertokens-root
@@ -63,7 +63,7 @@ jobs:
           ref: master
 
       - name: Checkout supertokens-core
-        uses: actions/checkout@v5
+        uses: actions/checkout@v5.1.0
         with:
           path: supertokens-root/supertokens-core
           token: ${{ secrets.GH_TOKEN || github.token }}
@@ -71,7 +71,7 @@ jobs:
           ref: ${{ github.head_ref }}
 
       - name: Checkout supertokens-plugin-interface
-        uses: actions/checkout@v5
+        uses: actions/checkout@v5.1.0
         with:
           repository: ${{ fromJson(needs.dependency-branches.outputs.repos)['plugin-interface'] }}
           path: supertokens-root/supertokens-plugin-interface
@@ -80,7 +80,7 @@ jobs:
           persist-credentials: ${{ github.repository != 'supertokens/supertokens-core-security' }}
 
       - name: Checkout supertokens-postgresql-plugin
-        uses: actions/checkout@v5
+        uses: actions/checkout@v5.1.0
         with:
           repository: ${{ fromJson(needs.dependency-branches.outputs.repos)['postgresql'] }}
           path: supertokens-root/supertokens-postgresql-plugin
@@ -175,13 +175,13 @@ jobs:
 
     steps:
       - name: Set up JDK 21.0.7
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v5.7.0
         with:
           java-version: 21.0.7
           distribution: zulu
 
       - name: Checkout supertokens-root
-        uses: actions/checkout@v5
+        uses: actions/checkout@v5.1.0
         with:
           persist-credentials: false
           repository: supertokens/supertokens-root
@@ -189,13 +189,13 @@ jobs:
           ref: master
 
       - name: Checkout supertokens-core
-        uses: actions/checkout@v5
+        uses: actions/checkout@v5.1.0
         with:
           persist-credentials: false
           path: supertokens-root/supertokens-core
 
       - name: Checkout supertokens-plugin-interface
-        uses: actions/checkout@v5
+        uses: actions/checkout@v5.1.0
         with:
           repository: ${{ fromJson(needs.dependency-branches.outputs.repos)['plugin-interface'] }}
           token: ${{ github.repository == 'supertokens/supertokens-core-security' && secrets.EMBARGO_REPO_TOKEN || github.token }}
@@ -205,7 +205,7 @@ jobs:
 
       - name: Checkout supertokens-postgresql-plugin
         if: matrix.plugin == 'postgresql'
-        uses: actions/checkout@v5
+        uses: actions/checkout@v5.1.0
         with:
           repository: ${{ fromJson(needs.dependency-branches.outputs.repos)['postgresql'] }}
           token: ${{ github.repository == 'supertokens/supertokens-core-security' && secrets.EMBARGO_REPO_TOKEN || github.token }}
@@ -269,7 +269,7 @@ jobs:
           ./gradlew test
 
       - name: Publish test report
-        uses: mikepenz/action-junit-report@v6
+        uses: mikepenz/action-junit-report@v6.6.1
         if: always()
         with:
           report_paths: '**/build/test-results/test/TEST-*.xml'
@@ -286,10 +286,10 @@ jobs:
     outputs:
       tag: ${{ steps.set_tag.outputs.TAG }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5.1.0
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v6.3.0
         with:
           python-version: '3.11'
       - name: Wait for Docker build
