@@ -3,6 +3,9 @@ name: Unit Tests
 on:
   workflow_call:
 
+permissions:
+  contents: read
+
 jobs:
   dependency-branches:
     name: Dependency Branches
@@ -28,6 +31,10 @@ jobs:
         run: python3 .github/helpers/resolve-mirror-dependency-branches.py
 
   test:
+    permissions:
+      contents: read
+      # The JUnit reporter publishes its check run.
+      checks: write
     name: Unit tests
     needs: dependency-branches
     strategy:
