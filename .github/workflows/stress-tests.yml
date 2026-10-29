@@ -36,6 +36,8 @@ on:
         type: string
         default: ''
 
+# No permissions block: the job takes its caller's scopes, id-token on the embargo path.
+
 jobs:
   stress-tests:
     runs-on: ubuntu-22.04

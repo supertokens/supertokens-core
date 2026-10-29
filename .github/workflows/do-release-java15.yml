@@ -55,6 +55,9 @@ on:
 env:
   total-runners: 6
 
+permissions:
+  contents: read
+
 jobs:
   # ── Validate inputs ───────────────────────────────────────────────
   # Fail fast on invalid input combinations before anything is registered
@@ -282,6 +285,10 @@ jobs:
           echo "json=${INDEX_JSON}" >> "$GITHUB_OUTPUT"
 
   test:
+    permissions:
+      contents: read
+      # The JUnit reporter publishes its check run.
+      checks: write
     name: Tests (${{ matrix.plugin }}) plugin, runner #${{ matrix.runner-index }}"
     needs: [ update-deps, register-core-version, runner-indexes ]
     runs-on: ubuntu-22.04
@@ -502,6 +509,10 @@ jobs:
     name: Stress tests
     if: inputs.run-stress-tests
     needs: [ build-docker ]
+    permissions:
+      contents: read
+      # The comparison step downloads the stats artifacts of earlier runs.
+      actions: read
     uses: ./.github/workflows/stress-tests.yml
     with:
       image: ${{ needs.build-docker.outputs.image-ref }}

@@ -65,6 +65,9 @@ on:
         type: boolean
         default: true
 
+permissions:
+  contents: read
+
 jobs:
   generate-jars:
     if: github.repository == 'supertokens/supertokens-core'

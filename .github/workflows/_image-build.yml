@@ -71,10 +71,14 @@ on:
         description: <repo>@<digest>, the input for stress tests and promotion.
         value: ${{ jobs.dockerhub-dev.outputs.image-ref || jobs.ecr.outputs.image-ref }}
 
+# No workflow-level permissions: the ecr job must inherit the embargo caller's id-token grant.
+
 jobs:
   validate:
     name: Validate build target
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
     steps:
       - name: Check target
         env:
@@ -90,6 +94,8 @@ jobs:
     needs: validate
     if: inputs.target == 'dockerhub-dev'
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       digest: ${{ steps.build.outputs.digest }}
