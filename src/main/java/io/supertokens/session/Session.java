@@ -71,6 +71,7 @@ import io.supertokens.useridmapping.UserIdMapping;
 import io.supertokens.useridmapping.UserIdMappingOptOut;
 import io.supertokens.useridmapping.UserIdType;
 import io.supertokens.utils.SemVer;
+import io.supertokens.utils.IdGenerator;
 import io.supertokens.utils.Utils;
 import org.jetbrains.annotations.TestOnly;
 
@@ -241,7 +242,7 @@ public class Session {
                 Arrays.stream(AccessTokenInfo.getRequiredAndProtectedProps(version)).anyMatch(userDataInJWT::has)) {
             throw new AccessTokenPayloadError("The user payload contains protected field");
         }
-        String sessionHandle = UUID.randomUUID().toString();
+        String sessionHandle = IdGenerator.generate(tenantIdentifier.toAppIdentifier(), main);
         if (!tenantIdentifier.getTenantId().equals(TenantIdentifier.DEFAULT_TENANT_ID)) {
             sessionHandle += "_" + tenantIdentifier.getTenantId();
         }

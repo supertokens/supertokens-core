@@ -40,6 +40,7 @@ import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoun
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.useridmapping.UserIdMapping;
 import io.supertokens.utils.JsonValidatorUtils.ValueType;
+import io.supertokens.utils.IdGenerator;
 import io.supertokens.utils.Utils;
 
 import java.util.*;
@@ -207,7 +208,7 @@ public class BulkImportUserUtils {
             String supertokensUserId = switch (idMode) {
                 case READ_STORED -> parseAndValidateFieldType(jsonLoginMethodObj, "superTokensUserId", ValueType.STRING,
                         true, String.class, errors, " for a loginMethod");
-                case GENERATE -> Utils.getUUIDv7();
+                case GENERATE -> IdGenerator.generate(appIdentifier, main);
             };
 
             if ("emailpassword".equals(recipeId)) {

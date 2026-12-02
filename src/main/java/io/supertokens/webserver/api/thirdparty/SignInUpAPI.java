@@ -81,7 +81,7 @@ public class SignInUpAPI extends WebserverAPI {
 
                 Storage storage = getTenantStorage(req);
                 ThirdParty.SignInUpResponse response = ThirdParty.signInUp2_7(
-                        tenantIdentifier, storage,
+                        tenantIdentifier, storage, main,
                         thirdPartyId, thirdPartyUserId, email, isEmailVerified);
                 UserIdMapping.populateExternalUserIdForUsers(main, tenantIdentifier.toAppIdentifier(), storage,
                         new AuthRecipeUserInfo[]{response.user});
