@@ -198,6 +198,11 @@ core_config_version: 0
 # "BCRYPT"
 # password_hashing_alg:
 
+# (DIFFERENT_ACROSS_APPS | OPTIONAL | Default: "V4"). The UUID version to use for new user IDs and session handles. V7
+# IDs start with the creation time, so new IDs sit next to each other in the database indexes instead of on random
+# pages. Existing IDs are not changed, and all other IDs and tokens stay V4. Values are "V4" | "V7"
+# user_id_format:
+
 # (OPTIONAL | Default: 11). Number of rounds to set for bcrypt password hashing
 # bcrypt_log_rounds:
 

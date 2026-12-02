@@ -55,6 +55,7 @@ import io.supertokens.pluginInterface.useridmapping.LockedUser;
 import io.supertokens.pluginInterface.useridmapping.UserLockingStorage;
 import io.supertokens.pluginInterface.useridmapping.UserNotFoundForLockingException;
 import io.supertokens.storageLayer.StorageLayer;
+import io.supertokens.utils.IdGenerator;
 import io.supertokens.utils.Utils;
 import org.jetbrains.annotations.TestOnly;
 
@@ -471,7 +472,7 @@ public class Passwordless {
 
         if (user == null) {
             long timeJoined = System.currentTimeMillis();
-            user = createPasswordlessUser(tenantIdentifier, storage, consumedDevice.email,
+            user = createPasswordlessUser(tenantIdentifier, storage, main, consumedDevice.email,
                     consumedDevice.phoneNumber, timeJoined);
 
             // Set email as verified, if using email
@@ -555,6 +556,7 @@ public class Passwordless {
     }
 
     public static AuthRecipeUserInfo createPasswordlessUser(TenantIdentifier tenantIdentifier, Storage storage,
+            Main main,
             String email, String phoneNumber, long timeJoined)
             throws TenantOrAppNotFoundException, StorageQueryException, RestartFlowException {
         PasswordlessSQLStorage passwordlessStorage = StorageUtils.getPasswordlessStorage(storage);
@@ -562,7 +564,7 @@ public class Passwordless {
         AppIdentifier appIdentifier = tenantIdentifier.toAppIdentifier();
 
         while (true) {
-            String userId = Utils.getUUID();
+            String userId = IdGenerator.generate(appIdentifier, main);
             try {
                 // Create the user and emit its user_creation event atomically on the same connection, so the
                 // event cannot be lost relative to the creation it records. The user-id retry loop on

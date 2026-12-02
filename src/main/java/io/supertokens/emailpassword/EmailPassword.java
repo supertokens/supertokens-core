@@ -75,6 +75,7 @@ import io.supertokens.pluginInterface.useridmapping.UserLockingStorage;
 import io.supertokens.pluginInterface.useridmapping.UserNotFoundForLockingException;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.useridmapping.UserIdType;
+import io.supertokens.utils.IdGenerator;
 import io.supertokens.utils.Utils;
 import io.supertokens.webserver.WebserverAPI;
 import io.supertokens.auditlog.UnauditedTransaction;
@@ -160,7 +161,7 @@ public class EmailPassword {
                 ? getConfiguredThirdPartyIdsLowerCase(appIdentifier, main) : new HashSet<>();
 
         while (true) {
-            String userId = Utils.getUUID();
+            String userId = IdGenerator.generate(appIdentifier, main);
             long timeJoined = System.currentTimeMillis();
 
             try {
@@ -365,7 +366,7 @@ public class EmailPassword {
 
         try {
             long timeJoined = System.currentTimeMillis();
-            response = createUserWithPasswordHash(tenantIdentifier, storage, email, passwordHash, timeJoined);
+            response = createUserWithPasswordHash(tenantIdentifier, storage, main, email, passwordHash, timeJoined);
         } catch (DuplicateEmailException e) {
             AuthRecipeUserInfo[] allUsers = epStorage.listPrimaryUsersByEmail(tenantIdentifier, email);
             AuthRecipeUserInfo userInfoToBeUpdated = null;
@@ -401,6 +402,7 @@ public class EmailPassword {
     // by contrast, now goes through startAuditedTransaction and emits its user_import event atomically.
     @UnauditedTransaction(justification = "Legacy unaudited transaction (PLAN-012 backlog); pending conversion to startAuditedTransaction or read-only exemption.")
     public static ImportUserResponse createUserWithPasswordHash(TenantIdentifier tenantIdentifier, Storage storage,
+            Main main,
             @Nonnull String email,
             @Nonnull String passwordHash, long timeJoined)
             throws StorageQueryException, DuplicateEmailException, TenantOrAppNotFoundException,
@@ -409,7 +411,7 @@ public class EmailPassword {
         ActivityLogSQLStorage auditStorage = (ActivityLogSQLStorage) storage;
         AppIdentifier appIdentifier = tenantIdentifier.toAppIdentifier();
         while (true) {
-            String userId = Utils.getUUID();
+            String userId = IdGenerator.generate(appIdentifier, main);
             try {
                 // Create the user and emit its user_creation event atomically on the same connection; the user-id
                 // retry loop on DuplicateUserIdException stays outside the transaction.

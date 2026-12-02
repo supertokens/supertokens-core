@@ -61,7 +61,7 @@ public class SignUpWithCredentialRegisterAPI extends WebserverAPI {
                     false);
             JsonObject credentialsData = InputParser.parseJsonObjectOrThrowError(input, "credential", false);
 
-            WebAuthNSignInUpResult signUpResult = WebAuthN.signUp(storage, tenantIdentifier, webauthnGeneratedOptionsId,
+            WebAuthNSignInUpResult signUpResult = WebAuthN.signUp(main, storage, tenantIdentifier, webauthnGeneratedOptionsId,
                     credentialsData);
 
             // No activity event on sign-up: the in-transaction user_creation lifecycle event already records

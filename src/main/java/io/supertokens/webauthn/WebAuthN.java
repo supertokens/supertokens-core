@@ -59,6 +59,7 @@ import io.supertokens.pluginInterface.webauthn.WebAuthNStoredCredential;
 import io.supertokens.pluginInterface.webauthn.exceptions.*;
 import io.supertokens.pluginInterface.webauthn.slqStorage.WebAuthNSQLStorage;
 import io.supertokens.useridmapping.UserIdMapping;
+import io.supertokens.utils.IdGenerator;
 import io.supertokens.utils.Utils;
 import io.supertokens.webauthn.data.WebAuthNSignInUpResult;
 import io.supertokens.webauthn.data.WebauthNCredentialRecord;
@@ -307,7 +308,7 @@ public class WebAuthN {
         }
     }
 
-    public static WebAuthNSignInUpResult signUp(Storage storage, TenantIdentifier tenantIdentifier,
+    public static WebAuthNSignInUpResult signUp(Main main, Storage storage, TenantIdentifier tenantIdentifier,
                                                 String optionsId, JsonObject credentialDataJson)
             throws InvalidWebauthNOptionsException, DuplicateEmailException, WebauthNVerificationFailedException,
             StorageQueryException, WebauthNOptionsNotExistsException, WebauthNInvalidFormatException{
@@ -323,7 +324,7 @@ public class WebAuthN {
 
                 while (true) {
                     try {
-                        String recipeUserId = Utils.getUUID();
+                        String recipeUserId = IdGenerator.generate(appIdentifier, main);
                         long timeJoined = System.currentTimeMillis();
 
                         WebAuthNOptions generatedOptions = webAuthNStorage.loadOptionsById_Transaction(tenantIdentifier,

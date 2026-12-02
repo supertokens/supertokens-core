@@ -51,6 +51,7 @@ import io.supertokens.pluginInterface.useridmapping.LockedUser;
 import io.supertokens.pluginInterface.useridmapping.UserLockingStorage;
 import io.supertokens.pluginInterface.useridmapping.UserNotFoundForLockingException;
 import io.supertokens.storageLayer.StorageLayer;
+import io.supertokens.utils.IdGenerator;
 import io.supertokens.utils.Utils;
 import org.jetbrains.annotations.TestOnly;
 
@@ -78,13 +79,13 @@ public class ThirdParty {
     // https://github.com/supertokens/supertokens-core/issues/295, so we changed the API spec.
     @Deprecated
     @UnauditedTransaction(justification = "Legacy unaudited transaction (PLAN-012 backlog); pending conversion to startAuditedTransaction or read-only exemption.")
-    public static SignInUpResponse signInUp2_7(TenantIdentifier tenantIdentifier, Storage storage,
+    public static SignInUpResponse signInUp2_7(TenantIdentifier tenantIdentifier, Storage storage, Main main,
                                                String thirdPartyId, String thirdPartyUserId, String email,
                                                boolean isEmailVerified)
             throws StorageQueryException, TenantOrAppNotFoundException {
         SignInUpResponse response = null;
         try {
-            response = signInUpHelper(tenantIdentifier, storage, thirdPartyId, thirdPartyUserId,
+            response = signInUpHelper(tenantIdentifier, storage, main, thirdPartyId, thirdPartyUserId,
                     email);
         } catch (EmailChangeNotAllowedException e) {
             throw new RuntimeException(e);
@@ -120,7 +121,7 @@ public class ThirdParty {
         try {
             Storage storage = StorageLayer.getStorage(main);
             return signInUp2_7(
-                    ResourceDistributor.getAppForTesting(), storage,
+                    ResourceDistributor.getAppForTesting(), storage, main,
                     thirdPartyId, thirdPartyUserId, email, isEmailVerified);
         } catch (TenantOrAppNotFoundException e) {
             throw new IllegalStateException(e);
@@ -175,7 +176,7 @@ public class ThirdParty {
             throw new TenantOrAppNotFoundException(tenantIdentifier);
         }
 
-        SignInUpResponse response = signInUpHelper(tenantIdentifier, storage, thirdPartyId, thirdPartyUserId,
+        SignInUpResponse response = signInUpHelper(tenantIdentifier, storage, main, thirdPartyId, thirdPartyUserId,
                 email);
 
         if (isEmailVerified) {
@@ -213,7 +214,7 @@ public class ThirdParty {
     }
 
     @UnauditedTransaction(justification = "Legacy unaudited transaction (PLAN-012 backlog); pending conversion to startAuditedTransaction or read-only exemption.")
-    private static SignInUpResponse signInUpHelper(TenantIdentifier tenantIdentifier, Storage storage,
+    private static SignInUpResponse signInUpHelper(TenantIdentifier tenantIdentifier, Storage storage, Main main,
                                                    String thirdPartyId, String thirdPartyUserId,
                                                    String email) throws StorageQueryException,
             TenantOrAppNotFoundException, EmailChangeNotAllowedException {
@@ -224,7 +225,7 @@ public class ThirdParty {
             long timeJoined = System.currentTimeMillis();
 
             try {
-                return createThirdPartyUser( tenantIdentifier, storage, thirdPartyId, thirdPartyUserId, email, timeJoined);
+                return createThirdPartyUser(tenantIdentifier, storage, main, thirdPartyId, thirdPartyUserId, email, timeJoined);
             } catch (DuplicateThirdPartyUserException e) {
                 // The user already exists, we will try to update the email if needed below
             }
@@ -411,7 +412,7 @@ public class ThirdParty {
         return true;
     }
 
-    public static SignInUpResponse createThirdPartyUser(TenantIdentifier tenantIdentifier, Storage storage,
+    public static SignInUpResponse createThirdPartyUser(TenantIdentifier tenantIdentifier, Storage storage, Main main,
             String thirdPartyId, String thirdPartyUserId, String email, long timeJoined)
             throws StorageQueryException, TenantOrAppNotFoundException, DuplicateThirdPartyUserException {
         ThirdPartySQLStorage tpStorage = StorageUtils.getThirdPartyStorage(storage);
@@ -420,7 +421,7 @@ public class ThirdParty {
 
         while (true) {
             // loop for sign up
-            String userId = Utils.getUUID();
+            String userId = IdGenerator.generate(appIdentifier, main);
 
             try {
                 // Create the user and emit its user_creation event atomically on the same connection, so the

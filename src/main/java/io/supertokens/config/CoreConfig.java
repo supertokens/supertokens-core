@@ -377,6 +377,15 @@ public class CoreConfig {
     @EnumProperty({"ARGON2", "BCRYPT"})
     private String password_hashing_alg = "BCRYPT";
 
+    @EnvName("USER_ID_FORMAT")
+    @NotConflictingInApp
+    @JsonProperty
+    @ConfigDescription("The UUID version to use for new user IDs and session handles. V7 IDs start with the " +
+            "creation time, so new IDs sit next to each other in the database indexes instead of on random " +
+            "pages. Existing IDs are not changed, and all other IDs and tokens stay V4. Values are \"V4\" | \"V7\". (Default: V4)")
+    @EnumProperty({"V4", "V7"})
+    private String user_id_format = "V4";
+
     @EnvName("ARGON2_ITERATIONS")
     @ConfigYamlOnly
     @JsonProperty
@@ -781,6 +790,14 @@ public class CoreConfig {
 
     public String getSuperTokensLoadOnlyCUD() {
         return supertokens_saas_load_only_cud;
+    }
+
+    public enum USER_ID_FORMAT {
+        V4, V7
+    }
+
+    public USER_ID_FORMAT getUserIdFormat() {
+        return USER_ID_FORMAT.valueOf(user_id_format.toUpperCase());
     }
 
     public enum PASSWORD_HASHING_ALG {
@@ -1321,6 +1338,10 @@ public class CoreConfig {
 
         if (!password_hashing_alg.equalsIgnoreCase("ARGON2") && !password_hashing_alg.equalsIgnoreCase("BCRYPT")) {
             throw new InvalidConfigException("'password_hashing_alg' must be one of 'ARGON2' or 'BCRYPT'");
+        }
+
+        if (!user_id_format.equalsIgnoreCase("V4") && !user_id_format.equalsIgnoreCase("V7")) {
+            throw new InvalidConfigException("'user_id_format' must be one of 'V4' or 'V7'");
         }
 
         if (password_hashing_alg.equalsIgnoreCase("ARGON2")) {

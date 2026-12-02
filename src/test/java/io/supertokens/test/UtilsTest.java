@@ -23,6 +23,7 @@ import org.junit.Test;
 import org.junit.rules.TestRule;
 
 import java.net.MalformedURLException;
+import java.util.UUID;
 
 import static org.junit.Assert.*;
 
@@ -242,5 +243,68 @@ public class UtilsTest {
         String expectedResult = "nothing";
         String gotResult = io.supertokens.utils.Utils.camelCaseToSnakeCase(original);
         assertEquals(expectedResult, gotResult);
+    }
+
+    @Test
+    public void uuidV7IsAVersion7RFCUUIDCarryingTheGivenTime() {
+        long now = System.currentTimeMillis();
+        String id = new io.supertokens.utils.IdGenerator.UUIDv7().next(now);
+
+        UUID uuid = UUID.fromString(id);
+        assertEquals(36, id.length());
+        assertEquals(7, uuid.version());
+        assertEquals(2, uuid.variant());
+        assertEquals(now, uuid.getMostSignificantBits() >>> 16);
+    }
+
+    @Test
+    public void uuidV7SortsInCreationOrderWithinTheSameMillisecond() {
+        io.supertokens.utils.IdGenerator.UUIDv7 generator = new io.supertokens.utils.IdGenerator.UUIDv7();
+        String previous = generator.next(1000);
+        for (int i = 0; i < 200000; i++) {
+            String next = generator.next(1000);
+            assertTrue(previous.compareTo(next) < 0);
+            previous = next;
+        }
+    }
+
+    @Test
+    public void uuidV7KeepsItsOrderWhenTheCounterRunsOutOrTheClockGoesBack() {
+        io.supertokens.utils.IdGenerator.UUIDv7 generator = new io.supertokens.utils.IdGenerator.UUIDv7();
+        String previous = generator.next(5000);
+        // more IDs than the 26-bit counter holds, with the clock stuck and then set back
+        for (int i = 0; i < (1 << 26) + 1000; i++) {
+            String next = generator.next(i % 2 == 0 ? 5000 : 4000);
+            if (previous.compareTo(next) >= 0) {
+                fail(previous + " is not before " + next);
+            }
+            previous = next;
+        }
+        assertTrue(UUID.fromString(previous).getMostSignificantBits() >>> 16 > 5000);
+        assertEquals(7, UUID.fromString(previous).version());
+    }
+
+    @Test
+    public void uuidV7IsUniqueAndOrderedAcrossThreads() throws Exception {
+        io.supertokens.utils.IdGenerator.UUIDv7 generator = new io.supertokens.utils.IdGenerator.UUIDv7();
+        java.util.List<String> ids = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        Thread[] threads = new Thread[8];
+        for (int t = 0; t < threads.length; t++) {
+            threads[t] = new Thread(() -> {
+                String previous = "";
+                for (int i = 0; i < 20000; i++) {
+                    String next = generator.next(System.currentTimeMillis());
+                    assertTrue(previous.compareTo(next) < 0);
+                    previous = next;
+                    ids.add(next);
+                }
+            });
+            threads[t].start();
+        }
+        for (Thread thread : threads) {
+            thread.join();
+        }
+        assertEquals(160000, ids.size());
+        assertEquals(160000, new java.util.HashSet<>(ids).size());
     }
 }

@@ -526,7 +526,7 @@ public class LifecycleMutationEventTest extends MultitenantTestBase {
         SQLStorage storage = (SQLStorage) StorageLayer.getStorage(main);
 
         AuthRecipeUserInfo user = Passwordless.createPasswordlessUser(new TenantIdentifier(null, null, null),
-                storage, "pless@example.com", null, System.currentTimeMillis());
+                storage, main, "pless@example.com", null, System.currentTimeMillis());
 
         List<Row> events = readEvents(storage, LifecycleEventType.USER_CREATION.getValue());
         assertEquals(1, events.size());
