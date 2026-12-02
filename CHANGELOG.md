@@ -7,11 +7,44 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-- New user IDs are UUID v7 (RFC 9562) instead of v4, for email password, passwordless, third party and WebAuthn
-  sign-ups and for bulk-imported users that get a generated ID. v7 IDs start with the creation time in milliseconds,
-  so inserts land at the end of the user ID indexes instead of on random pages. They are the same 36-character UUID
-  string, so no schema or API change is needed and existing v4 IDs keep working. Other IDs (sessions, codes, signing
-  keys, the WebAuthn user handle, dashboard users) stay v4. ([#1503](https://github.com/supertokens/supertokens-core/issues/1503))
+- Adds the `user_id_format` core config (`V4` | `V7`, default `V4`), set per app. With `V7`, new user IDs (email
+  password, passwordless, third party and WebAuthn sign-ups, and bulk-imported users that get a generated ID) and
+  new session handles are UUID v7 (RFC 9562) instead of v4. v7 IDs start with the creation time in milliseconds, so
+  inserts land at the end of the indexes instead of on random pages. IDs made in the same millisecond still sort in
+  the order they were made (RFC 9562 monotonic counter), and each app has its own generator. Bulk-imported users get
+  their ID when the import is submitted. They are the same 36-character UUID string, so no schema or API change is
+  needed and existing v4 IDs keep working. All other IDs and secrets stay v4.
+  ([#1503](https://github.com/supertokens/supertokens-core/issues/1503))
+
+## [12.5.1]
+
+- Session refresh and sign-out commit once: `POST /recipe/session/refresh` writes the session update and its
+  `token_refresh` activity event in one transaction, and `POST /recipe/session/remove` writes the deletes and the
+  `sign_out` event in one transaction (per database for session handles on several databases). The event is no
+  longer best-effort: if it cannot be written, the request fails and nothing is changed. Lookups of the user's
+  sessions, linked accounts and user id mappings run inside that transaction.
+- Behaviour change: revoking sessions by `sessionHandles` now records a `sign_out` activity event for each user
+  whose session was revoked (attributed to their SuperTokens user id), like revoking by `userId` already did.
+  Unknown or already revoked handles record nothing and write nothing. This includes revocations from the dashboard
+  and the revocation an SDK sends after a legacy token-theft response (no reuse subtype), which is recorded as the
+  victim's `sign_out`; a reused session that the core revokes itself (CDI 5.6+) records none.
+- Revoking a user's sessions across all tenants revokes the sessions a tenant on a database other than the user's
+  holds for them in a separate write on that database, outside the transaction with the `sign_out`.
+- The OAuth token and auth APIs (`POST /recipe/oauth/token`, `POST /recipe/oauth/auth`) write the session's activity
+  event in the same transaction as the OAuth session row, so each request commits once; `client_credentials` writes
+  its token stats and session rows in one transaction. A failed activity event write now fails the request instead
+  of being ignored. For a session whose tenant has its own database, the event is written there right after the
+  OAuth row commits.
+- Fixes the last-active rollup getting stuck on a large backlog: it now folds in one-hour slices, advancing its
+  watermark after each, and logs the cause to the console after 3 failed passes in a row. While a backlog is being
+  caught up, a user linked to another account in a not-yet-folded slice can be counted alongside that account.
+- Updates jackson to 2.22.4 and guava to 33.7.2 to fix CVE-2026-68497, CVE-2026-91776, CVE-2026-91777,
+  CVE-2026-89407, CVE-2026-89425 and CVE-2026-102554 in the docker image.
+- Cron jobs work on at most `cron_storage_parallelism` (new, default 4) storages at once per job, and jobs first
+  scheduled a full interval out start at a random offset, so they no longer connect to every tenant database at the
+  same instant ([#1519](https://github.com/supertokens/supertokens-core/issues/1519)).
+- The WebAuthn and OAuth cleanup cron jobs now delete expired data; they never ran before.
+- Fixes encrypted non-ASCII values not decrypting correctly on JVMs whose default charset isn't UTF-8.
 
 ## [12.5.0]
 
