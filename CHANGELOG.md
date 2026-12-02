@@ -10,7 +10,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Adds the `user_id_format` core config (`V4` | `V7`, default `V4`), set per app. With `V7`, new user IDs (email
   password, passwordless, third party and WebAuthn sign-ups, and bulk-imported users that get a generated ID) and
   new session handles are UUID v7 (RFC 9562) instead of v4. v7 IDs start with the creation time in milliseconds, so
-  inserts land at the end of the indexes instead of on random pages. IDs made in the same millisecond still sort in
+  new IDs sit next to each other in the indexes instead of on random pages. IDs made in the same millisecond still sort in
   the order they were made (RFC 9562 monotonic counter), and each app has its own generator. Bulk-imported users get
   their ID when the import is submitted. They are the same 36-character UUID string, so no schema or API change is
   needed and existing v4 IDs keep working. All other IDs and secrets stay v4.

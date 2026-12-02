@@ -200,8 +200,8 @@ disable_telemetry: true
 # password_hashing_alg:
 
 # (DIFFERENT_ACROSS_APPS | OPTIONAL | Default: "V4"). The UUID version to use for new user IDs and session handles. V7
-# IDs start with the creation time, so they are added to the end of the database indexes. Existing IDs are not changed,
-# and all other IDs and tokens stay V4. Values are "V4" | "V7"
+# IDs start with the creation time, so new IDs sit next to each other in the database indexes instead of on random
+# pages. Existing IDs are not changed, and all other IDs and tokens stay V4. Values are "V4" | "V7"
 # user_id_format:
 
 # (OPTIONAL | Default: 11). Number of rounds to set for bcrypt password hashing

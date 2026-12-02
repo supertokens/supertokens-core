@@ -381,8 +381,8 @@ public class CoreConfig {
     @NotConflictingInApp
     @JsonProperty
     @ConfigDescription("The UUID version to use for new user IDs and session handles. V7 IDs start with the " +
-            "creation time, so they are added to the end of the database indexes. Existing IDs are not changed, " +
-            "and all other IDs and tokens stay V4. Values are \"V4\" | \"V7\". (Default: V4)")
+            "creation time, so new IDs sit next to each other in the database indexes instead of on random " +
+            "pages. Existing IDs are not changed, and all other IDs and tokens stay V4. Values are \"V4\" | \"V7\". (Default: V4)")
     @EnumProperty({"V4", "V7"})
     private String user_id_format = "V4";
 
