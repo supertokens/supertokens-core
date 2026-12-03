@@ -47,6 +47,7 @@ import org.apache.catalina.filters.RemoteAddrFilter;
 import org.jetbrains.annotations.TestOnly;
 
 import java.io.IOException;
+import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -56,6 +57,7 @@ import java.util.regex.PatternSyntaxException;
 public abstract class WebserverAPI extends HttpServlet {
 
     private static final long serialVersionUID = 1L;
+    public static final String STRICT_CUD_HEADER = "x-supertokens-strict-cud";
     protected final Main main;
     public static final Set<SemVer> supportedVersions = new HashSet<>();
     // Test-only hook around every request, called on the servlet thread that handles it; null outside tests.
@@ -419,11 +421,31 @@ public abstract class WebserverAPI extends HttpServlet {
         }
     }
 
+    private static boolean isStrictCUDHeaderEnabled(HttpServletRequest req) {
+        Enumeration<String> values = req.getHeaders(STRICT_CUD_HEADER);
+        if (values != null) {
+            while (values.hasMoreElements()) {
+                String value = values.nextElement();
+                if (value != null && "true".equalsIgnoreCase(value.trim())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        String headerValue = req.getHeader(STRICT_CUD_HEADER);
+        return headerValue != null && "true".equalsIgnoreCase(headerValue.trim());
+    }
+
     private String getConnectionUriDomain(HttpServletRequest req) throws ServletException {
         String connectionUriDomain = req.getServerName();
+        if (connectionUriDomain == null || connectionUriDomain.trim().isEmpty()) {
+            throw new ServletException(
+                    new BadRequestException("connectionUriDomain should not be an empty String"));
+        }
         connectionUriDomain = Utils.normalizeAndValidateConnectionUriDomain(connectionUriDomain, false);
 
-        if (MultitenancyHelper.getInstance(main).isConnectionUriDomainPresentInDb(connectionUriDomain)) {
+        if (!connectionUriDomain.isEmpty()
+                && MultitenancyHelper.getInstance(main).isConnectionUriDomainPresentInDb(connectionUriDomain)) {
             CoreConfig baseConfig = Config.getBaseConfig(main);
             if (baseConfig.getSuperTokensLoadOnlyCUD() != null) {
                 if (!connectionUriDomain.equals(baseConfig.getSuperTokensLoadOnlyCUD())) {
@@ -432,6 +454,11 @@ public abstract class WebserverAPI extends HttpServlet {
             }
 
             return connectionUriDomain;
+        }
+
+        if (isStrictCUDHeaderEnabled(req)) {
+            throw new ServletException(
+                    new TenantOrAppNotFoundException(new TenantIdentifier(connectionUriDomain, null, null)));
         }
 
         return null;
@@ -699,7 +726,7 @@ public abstract class WebserverAPI extends HttpServlet {
             super.service(req, resp);
 
         } catch (Exception e) {
-            Logging.error(main, tenantIdentifier,
+            Logging.error(main, tenantIdentifier != null ? tenantIdentifier : TenantIdentifier.BASE_TENANT,
                     "API threw an exception: " + req.getMethod() + " " + req.getRequestURI(),
                     Main.isTesting, e);
 
@@ -754,7 +781,8 @@ public abstract class WebserverAPI extends HttpServlet {
                 GlobalRequestStats.getInstance(main).incrementForStatus(resp.getStatus());
             }
         }
-        Logging.info(main, tenantIdentifier, "API ended: " + req.getRequestURI() + ". Method: " + req.getMethod(),
+        Logging.info(main, tenantIdentifier != null ? tenantIdentifier : TenantIdentifier.BASE_TENANT,
+                "API ended: " + req.getRequestURI() + ". Method: " + req.getMethod(),
                 false);
 
         if (tenantIdentifier != null) {

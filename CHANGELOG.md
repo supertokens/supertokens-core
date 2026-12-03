@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Adds an opt-in `x-supertokens-strict-cud: true` request header that fails closed with HTTP 400
+  (`TenantOrAppNotFoundException`) when the request's `Host` is not a registered connection URI domain, instead of
+  falling back to the base connection URI domain. Behavior is unchanged when the header is absent or not `true`.
+
 ## [12.5.1]
 
 - Session refresh and sign-out commit once: `POST /recipe/session/refresh` writes the session update and its
