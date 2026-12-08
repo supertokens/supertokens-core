@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [12.5.2]
+
+- A non-rotating OAuth refresh (`POST /recipe/oauth/token`) waits at most 5 seconds for another refresh of the same
+  token to finish, then answers `temporarily_unavailable` (`statusCode` 503) instead of queuing without limit.
+
 ## [12.5.1]
 
 - Session refresh and sign-out commit once: `POST /recipe/session/refresh` writes the session update and its

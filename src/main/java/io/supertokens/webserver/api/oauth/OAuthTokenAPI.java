@@ -66,6 +66,7 @@ import java.security.spec.InvalidKeySpecException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
 public class OAuthTokenAPI extends WebserverAPI {
@@ -83,6 +84,15 @@ public class OAuthTokenAPI extends WebserverAPI {
      */
     private static final ConcurrentHashMap<String, ReentrantLock> REFRESH_LOCKS =
             new ConcurrentHashMap<>();
+
+    /**
+     * How long a non-rotating refresh waits for its token's lock before failing with {@code temporarily_unavailable}
+     * (503). Each request holds the lock for a few OAuth provider round-trips, so without a bound a client that
+     * refreshes one token faster than that builds a queue that outlives the callers' own timeouts: requests run after
+     * their client has gone, each holding a webserver thread. Kept below common 10 s proxy timeouts. Not final so
+     * tests can shorten it.
+     */
+    public static volatile long refreshLockWaitMillis = 5000;
 
     public OAuthTokenAPI(Main main) {
         super(main, RECIPE_ID.OAUTH.toString());
@@ -344,6 +354,10 @@ public class OAuthTokenAPI extends WebserverAPI {
      * transaction at a time, holding the connection during Hydra HTTP calls cannot exhaust
      * the connection pool.</p>
      *
+     * <p>The JVM lock is waited on for at most {@link #refreshLockWaitMillis}; a request that cannot get it in time
+     * answers {@code temporarily_unavailable} (503) without touching the database. That also bounds the DB lock wait,
+     * since at most one request per instance can be queued on the row.</p>
+     *
      * <p>For non-SQL storage backends the JVM lock alone is used (no DB-level locking).</p>
      */
     private void handleNonRotatingRefreshWithLock(
@@ -361,7 +375,24 @@ public class OAuthTokenAPI extends WebserverAPI {
                     "OAuth non-rotating refresh: lock contended for token ...'"
                             + tokenSuffix(externalRefreshToken) + "' — queuing");
         }
-        lock.lock();
+        boolean acquired;
+        try {
+            acquired = lock.tryLock(refreshLockWaitMillis, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ServletException(e);
+        }
+        if (!acquired) {
+            // Fail fast instead of queuing without bound. Since this request never enters the DB transaction, the
+            // FOR UPDATE row lock below is also waited on by at most one request per core instance.
+            Logging.warn(main, appIdentifier.getAsPublicTenantIdentifier(),
+                    "OAuth non-rotating refresh: gave up waiting " + refreshLockWaitMillis
+                            + " ms for the lock of token ...'" + tokenSuffix(externalRefreshToken)
+                            + "' — the client is refreshing this token faster than it can be served");
+            OAuthProxyHelper.handleOAuthAPIException(resp, new OAuthAPIException("temporarily_unavailable",
+                    "Another refresh of this token is in progress. Retry later.", 503));
+            return;
+        }
         try {
             if (storage instanceof OAuthSQLStorage) {
                 handleNonRotatingRefresh(req, resp, appIdentifier, (OAuthSQLStorage) storage, oauthClient,
