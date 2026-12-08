@@ -12,6 +12,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   lock or a shared result, then answers `temporarily_unavailable` (`statusCode` 503) instead of queuing without limit.
 - The `migration_mode` → `MIGRATED` transition no longer refuses apps with users that have no login method left (such
   as the anchor of a linked group whose own login method was deleted).
+- The last-active rollup works from the latest watermark of any tenant on a database, so it no longer re-folds up to
+  the whole retention window when the tenant it stores its watermark under changes.
 
 ## [12.5.1]
 

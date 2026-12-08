@@ -16,16 +16,20 @@
 
 package io.supertokens.test;
 
+import com.google.gson.JsonObject;
 import io.supertokens.ProcessState;
 import io.supertokens.cronjobs.CronTaskTest;
 import io.supertokens.cronjobs.rollupUserLastActive.RollupDirtySignal;
 import io.supertokens.cronjobs.rollupUserLastActive.RollupUserLastActive;
+import io.supertokens.featureflag.EE_FEATURES;
+import io.supertokens.featureflag.FeatureFlagTestContent;
 import io.supertokens.inmemorydb.Start;
 import io.supertokens.pluginInterface.KeyValueInfo;
 import io.supertokens.pluginInterface.exceptions.StorageQueryException;
 import io.supertokens.pluginInterface.Storage;
 import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
 import io.supertokens.storageLayer.StorageLayer;
+import io.supertokens.test.multitenant.api.TestMultitenancyAPIHelper;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.Rule;
@@ -390,6 +394,81 @@ public class RollupUserLastActiveTest {
         stopFixture(f);
     }
 
+    /**
+     * Several tenants share one storage, and each can hold a watermark: the representative tenant (the first in
+     * the storage's tenant group) is not stable, so an earlier representative, or a manual fix-up, may have left
+     * a newer watermark under another tenant. A pass works from the latest watermark of any tenant in the
+     * storage, not from the representative's own stale one.
+     */
+    @Test
+    public void aPassWorksFromTheLatestWatermarkOfAnyTenantInTheStorage() throws Exception {
+        TestFixture f = startFixture("t1", "t2");
+        TenantIdentifier other = anotherTenantInTheStorage(f);
+
+        long now = System.currentTimeMillis();
+        // The representative's watermark is two weeks old; another tenant's is an hour old and is the true
+        // progress of the storage's rollup.
+        setWatermark(f.storage, f.representative, now - 14 * DAY_MS);
+        setWatermark(f.storage, other, now - 60 * 60 * 1000L);
+
+        // A probe between the two watermarks: a pass that starts from the representative's stale watermark
+        // (or from retention) folds it, a pass that starts from the latest watermark does not.
+        String probe = "rollup-latest-probe";
+        String fresh = "rollup-latest-fresh";
+        insertUserLastActiveEvent(f.storage, probe, now - 3 * DAY_MS);
+        insertUserLastActiveEvent(f.storage, fresh, now - 10 * 60 * 1000L);
+
+        RollupDirtySignal.getInstance(f.main).markDirty(f.userPoolId);
+        f.cron.runOncePerStorageForTesting(f.representative, f.storage);
+
+        assertEquals(Long.valueOf(now - 10 * 60 * 1000L), getLastActive(f.storage, fresh));
+        assertNull(getLastActive(f.storage, probe));
+        // The pass writes its progress under the representative, which is now the latest again.
+        Long written = getWatermark(f.storage, f.representative);
+        assertNotNull(written);
+        assertTrue(written >= now);
+
+        stopFixture(f);
+    }
+
+    /**
+     * When the representative changes (a tenant was added or removed, a reload, a restart), the new
+     * representative has no watermark of its own. Its first pass continues from the previous representative's
+     * watermark instead of re-folding the whole retention window.
+     */
+    @Test
+    public void aNewRepresentativeContinuesFromThePreviousRepresentativesWatermark() throws Exception {
+        TestFixture f = startFixture("t1", "t2");
+        TenantIdentifier next = anotherTenantInTheStorage(f);
+
+        long now = System.currentTimeMillis();
+        String first = "rollup-switch-first";
+        insertUserLastActiveEvent(f.storage, first, now - 5 * 60 * 1000L);
+        RollupDirtySignal.getInstance(f.main).markDirty(f.userPoolId);
+        f.cron.runOncePerStorageForTesting(f.representative, f.storage);
+        assertEquals(Long.valueOf(now - 5 * 60 * 1000L), getLastActive(f.storage, first));
+        Long previous = getWatermark(f.storage, f.representative);
+        assertNotNull(previous);
+        assertNull(getWatermark(f.storage, next));
+
+        // A probe well before the previous watermark: only a pass that falls back to now - retention folds it.
+        String probe = "rollup-switch-probe";
+        String second = "rollup-switch-second";
+        insertUserLastActiveEvent(f.storage, probe, now - 3 * DAY_MS);
+        insertUserLastActiveEvent(f.storage, second, now + 1000);
+
+        RollupDirtySignal.getInstance(f.main).markDirty(f.userPoolId);
+        f.cron.runOncePerStorageForTesting(next, f.storage);
+
+        assertEquals(Long.valueOf(now + 1000), getLastActive(f.storage, second));
+        assertNull(getLastActive(f.storage, probe));
+        Long written = getWatermark(f.storage, next);
+        assertNotNull(written);
+        assertTrue(written >= previous);
+
+        stopFixture(f);
+    }
+
     // ---- fixture ----
 
     private static class TestFixture {
@@ -401,10 +480,14 @@ public class RollupUserLastActiveTest {
         RollupUserLastActive cron;
     }
 
-    private TestFixture startFixture() throws Exception {
+    private TestFixture startFixture(String... tenantIds) throws Exception {
         String[] args = {"../"};
         TestingProcessManager.TestingProcess process = TestingProcessManager.startIsolatedProcess(args, false);
         process.getProcess().setForceInMemoryDB();
+        if (tenantIds.length > 0) {
+            FeatureFlagTestContent.getInstance(process.getProcess())
+                    .setKeyValue(FeatureFlagTestContent.ENABLED_FEATURES, new EE_FEATURES[]{EE_FEATURES.MULTI_TENANCY});
+        }
         // Neutralise the auto-registered rollup cron so only the test-driven passes run.
         CronTaskTest.getInstance(process.getProcess())
                 .setInitialWaitTimeInSeconds(RollupUserLastActive.RESOURCE_KEY, 24 * 3600);
@@ -412,6 +495,12 @@ public class RollupUserLastActiveTest {
                 .setIntervalInSeconds(RollupUserLastActive.RESOURCE_KEY, 24 * 3600);
         process.startProcess();
         assertNotNull(process.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STARTED));
+
+        // Tenants of the public app on the same (in-memory) storage, so they share one user pool group.
+        for (String tenantId : tenantIds) {
+            TestMultitenancyAPIHelper.createTenant(process.getProcess(), new TenantIdentifier(null, null, null),
+                    tenantId, true, true, true, new JsonObject());
+        }
 
         TestFixture f = new TestFixture();
         f.main = process.getProcess();
@@ -422,6 +511,24 @@ public class RollupUserLastActiveTest {
         f.userPoolId = f.storage.getUserPoolId();
         f.cron = RollupUserLastActive.getNewInstanceForTesting(process.getProcess(), tenantsInfo);
         return f;
+    }
+
+    private TenantIdentifier anotherTenantInTheStorage(TestFixture f) {
+        List<TenantIdentifier> group = null;
+        for (List<TenantIdentifier> g : f.cron.getTenantsInfo()) {
+            if (g.contains(f.representative)) {
+                group = g;
+            }
+        }
+        assertNotNull(group);
+        assertEquals(3, group.size());
+        for (TenantIdentifier t : group) {
+            if (!t.equals(f.representative)) {
+                return t;
+            }
+        }
+        fail("the storage has no tenant besides the representative");
+        return null;
     }
 
     private void stopFixture(TestFixture f) throws Exception {

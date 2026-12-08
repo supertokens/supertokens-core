@@ -72,11 +72,16 @@ import java.util.concurrent.ConcurrentHashMap;
  *   concurrent instance holds its rollup lock returns {@code false}, and this pass then leaves the
  *   watermark where it was (re-arming the dirty flag) so the unfolded window is retried, rather than
  *   advancing past a window it never folded. The
- *   watermark lives in the key-value store under a reserved key, addressed via the representative tenant.
- *   Representative selection need not be stable across restarts or config reloads: if a different tenant
- *   in the same userPoolId group is picked, the prior watermark is merely orphaned and the next pass
- *   re-folds an idempotent window from the retention fallback — a heavier catch-up, never an incorrect
- *   result.
+ *   watermark lives in the key-value store under a reserved key, written via the representative tenant.
+ *   The representative is the first tenant of the storage's userPoolId group, whose order is not stable:
+ *   adding or removing a tenant, a config reload or a restart can pick another one, leaving the old
+ *   tenant's watermark behind. So a pass reads the watermark of every tenant in the group and works from
+ *   the latest one. Each stored watermark was written in the transaction of a fold that covered the whole
+ *   storage, so every one of them is a valid "folded up to here" point and the latest is the true progress.
+ *   Reading only the representative's would restart a storage whose representative changed from that
+ *   tenant's stale watermark, or from {@code now - retention} if it has none: a re-fold of up to the whole
+ *   retention window, during which recent activity is not folded, and which on a large storage may not
+ *   finish at all, until unfolded activity ages out of retention and is lost.
  *   <li>On failure — or on a skipped fold — the dirty flag is re-armed so the next tick retries.
  * </ul>
  *
@@ -173,7 +178,7 @@ public class RollupUserLastActive extends CronTask {
             int retentionDays = Config.getConfig(representative, main).getActivityLogRetentionDays();
             long retentionMs = retentionDays * 24L * 60L * 60L * 1000L;
 
-            Long watermark = getWatermark(activeUsersStorage, representative);
+            Long watermark = getLatestWatermark(activeUsersStorage, representative);
             long windowStart = watermark == null
                     ? runStart - retentionMs
                     : Math.max(watermark - WINDOW_MARGIN_MS, runStart - retentionMs);
@@ -275,11 +280,32 @@ public class RollupUserLastActive extends CronTask {
         return root == e ? rootText : e.getClass().getSimpleName() + " <- " + rootText;
     }
 
-    private Long getWatermark(ActiveUsersSQLStorage storage, TenantIdentifier representative)
+    /*
+     * The latest watermark stored under any tenant of the representative's storage (see the class comment), or
+     * null if none of them has one. Plain auto-committed reads, one per tenant: no transaction is needed just to
+     * fetch the watermark. A value that doesn't parse is skipped like a missing one, so one bad row can't stop
+     * the rollup.
+     */
+    private Long getLatestWatermark(ActiveUsersSQLStorage storage, TenantIdentifier representative)
             throws Exception {
-        // A plain auto-committed read — no transaction needed just to fetch the watermark.
-        KeyValueInfo info = storage.getKeyValue(representative, WATERMARK_KEY);
-        return info == null ? null : Long.parseLong(info.value);
+        Long latest = null;
+        for (TenantIdentifier tenant : getTenantsInSameUserPool(representative)) {
+            KeyValueInfo info = storage.getKeyValue(tenant, WATERMARK_KEY);
+            if (info == null) {
+                continue;
+            }
+            long value;
+            try {
+                value = Long.parseLong(info.value);
+            } catch (NumberFormatException e) {
+                Logging.warn(main, tenant, "Ignoring an unparsable last-active rollup watermark: " + info.value);
+                continue;
+            }
+            if (latest == null || value > latest) {
+                latest = value;
+            }
+        }
+        return latest;
     }
 
     @Override

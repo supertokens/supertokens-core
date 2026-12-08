@@ -414,6 +414,21 @@ public abstract class CronTask extends ResourceDistributor.SingletonResource imp
         }
     }
 
+    // The tenants in the representative's user pool group, from this task's current tenantsInfo. Falls back to
+    // the representative alone when no group contains it.
+    protected List<TenantIdentifier> getTenantsInSameUserPool(TenantIdentifier representative) {
+        synchronized (lock) {
+            if (tenantsInfo != null) {
+                for (List<TenantIdentifier> group : tenantsInfo) {
+                    if (group.contains(representative)) {
+                        return new ArrayList<>(group);
+                    }
+                }
+            }
+        }
+        return List.of(representative);
+    }
+
     @TestOnly
     public List<List<TenantIdentifier>> getTenantsInfo() {
         return this.tenantsInfo;
