@@ -14,6 +14,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   as the anchor of a linked group whose own login method was deleted).
 - The last-active rollup works from the latest watermark of any tenant on a database, so it no longer re-folds up to
   the whole retention window when the tenant it stores its watermark under changes.
+- Per-database cronjobs pick their representative tenant predictably: the public app's public tenant when the
+  database has it, otherwise the public tenant of the first app by name. Before, it depended on hash order.
 
 ## [12.5.1]
 

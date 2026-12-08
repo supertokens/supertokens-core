@@ -73,10 +73,11 @@ import java.util.concurrent.ConcurrentHashMap;
  *   watermark where it was (re-arming the dirty flag) so the unfolded window is retried, rather than
  *   advancing past a window it never folded. The
  *   watermark lives in the key-value store under a reserved key, written via the representative tenant.
- *   The representative is the first tenant of the storage's userPoolId group, whose order is not stable:
- *   adding or removing a tenant, a config reload or a restart can pick another one, leaving the old
- *   tenant's watermark behind. So a pass reads the watermark of every tenant in the group and works from
- *   the latest one. Each stored watermark was written in the transaction of a fold that covered the whole
+ *   The representative is the first tenant of the storage's userPoolId group
+ *   ({@link StorageLayer#REPRESENTATIVE_ORDER}): the public app's public tenant when the storage has it. It
+ *   still changes when an app or tenant that sorts first is added to or removed from the storage, and
+ *   before 12.5.2 it was picked by hash order, so other tenants may hold an older or newer watermark. So a
+ *   pass reads the watermark of every tenant in the group and works from the latest one. Each stored watermark was written in the transaction of a fold that covered the whole
  *   storage, so every one of them is a valid "folded up to here" point and the latest is the true progress.
  *   Reading only the representative's would restart a storage whose representative changed from that
  *   tenant's stale watermark, or from {@code now - retention} if it has none: a re-fold of up to the whole
