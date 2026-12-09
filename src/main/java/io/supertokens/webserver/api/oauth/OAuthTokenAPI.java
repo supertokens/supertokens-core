@@ -375,8 +375,10 @@ public class OAuthTokenAPI extends WebserverAPI {
      * writes the recorded response to its own client. A request with the same {@link #sharedRefreshKey} that arrives
      * while the leader runs waits for the leader's response (or exception) and gets a copy of it, instead of taking
      * the lock and doing its own provider exchange. So identical concurrent requests cost one exchange and get the same
-     * tokens. A waiting request gives up after {@link #refreshLockWaitMillis} with {@code temporarily_unavailable}
-     * (503), like a request that cannot get the lock.</p>
+     * tokens. Every request, leader or follower, waits at most {@link #refreshLockWaitMillis} from its own arrival
+     * and then answers {@code temporarily_unavailable} (503), like a request that cannot get the lock. A leader whose
+     * limit runs out before it gets the lock does not run, and its followers are not given its 503: they try again
+     * (as leader or follower) with what is left of their own limit.</p>
      *
      * <p>The key covers every input of the request, credentials included: the provider authenticates the client, so a
      * request may only receive a result it would have got itself. A request that differs in anything (another client
@@ -392,61 +394,75 @@ public class OAuthTokenAPI extends WebserverAPI {
 
         String key = sharedRefreshKey(appIdentifier, formFields, headers, iss, accessTokenUpdate, idTokenUpdate,
                 useDynamicKey);
-        CompletableFuture<CapturedResponse> mine = new CompletableFuture<>();
-        CompletableFuture<CapturedResponse> inFlight = IN_FLIGHT_REFRESHES.putIfAbsent(key, mine);
+        // Each request waits at most refreshLockWaitMillis from its own arrival, whichever request it waits behind.
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(refreshLockWaitMillis);
+        while (true) {
+            CompletableFuture<CapturedResponse> mine = new CompletableFuture<>();
+            CompletableFuture<CapturedResponse> inFlight = IN_FLIGHT_REFRESHES.putIfAbsent(key, mine);
 
-        if (inFlight != null) {
-            Logging.debug(main, appIdentifier.getAsPublicTenantIdentifier(),
-                    "OAuth non-rotating refresh: identical refresh of token ...'" + tokenSuffix(externalRefreshToken)
-                            + "' in flight — sharing its result");
-            CapturedResponse shared;
-            WAITING_REFRESHES.incrementAndGet();
+            if (inFlight != null) {
+                Logging.debug(main, appIdentifier.getAsPublicTenantIdentifier(),
+                        "OAuth non-rotating refresh: identical refresh of token ...'"
+                                + tokenSuffix(externalRefreshToken) + "' in flight — sharing its result");
+                CapturedResponse shared;
+                WAITING_REFRESHES.incrementAndGet();
+                try {
+                    shared = inFlight.get(Math.max(0, deadlineNanos - System.nanoTime()), TimeUnit.NANOSECONDS);
+                } catch (TimeoutException e) {
+                    respondRefreshBusy(resp, appIdentifier, externalRefreshToken);
+                    return;
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new ServletException(e);
+                } catch (ExecutionException e) {
+                    // The leader failed: fail the same way it did.
+                    Throwable cause = e.getCause();
+                    if (cause instanceof ServletException) {
+                        throw (ServletException) cause;
+                    }
+                    if (cause instanceof IOException) {
+                        throw (IOException) cause;
+                    }
+                    if (cause instanceof RuntimeException) {
+                        throw (RuntimeException) cause;
+                    }
+                    if (cause instanceof Error) {
+                        throw (Error) cause;
+                    }
+                    throw new ServletException(cause);
+                } finally {
+                    WAITING_REFRESHES.decrementAndGet();
+                }
+                if (shared == null) {
+                    // The leader's own limit ran out before it got the lock, so it did not run. Its 503 is not ours:
+                    // try again (as leader or follower) with what is left of this request's limit.
+                    continue;
+                }
+                shared.writeTo(resp);
+                return;
+            }
+
+            CapturedResponse result;
             try {
-                shared = inFlight.get(refreshLockWaitMillis, TimeUnit.MILLISECONDS);
-            } catch (TimeoutException e) {
+                CapturedResponse.Recorder recorder = new CapturedResponse.Recorder(resp);
+                boolean ran = handleNonRotatingRefreshWithLock(req, recorder, appIdentifier, storage, oauthClient,
+                        externalRefreshToken, formFields, headers, iss, accessTokenUpdate, idTokenUpdate,
+                        useDynamicKey, deadlineNanos);
+                result = ran ? recorder.capture() : null;
+            } catch (IOException | ServletException | RuntimeException | Error e) {
+                IN_FLIGHT_REFRESHES.remove(key, mine);
+                mine.completeExceptionally(e);
+                throw e;
+            }
+            IN_FLIGHT_REFRESHES.remove(key, mine);
+            mine.complete(result); // null tells the followers that this request did not get the lock
+            if (result == null) {
                 respondRefreshBusy(resp, appIdentifier, externalRefreshToken);
                 return;
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new ServletException(e);
-            } catch (ExecutionException e) {
-                // The leader failed: fail the same way it did.
-                Throwable cause = e.getCause();
-                if (cause instanceof ServletException) {
-                    throw (ServletException) cause;
-                }
-                if (cause instanceof IOException) {
-                    throw (IOException) cause;
-                }
-                if (cause instanceof RuntimeException) {
-                    throw (RuntimeException) cause;
-                }
-                if (cause instanceof Error) {
-                    throw (Error) cause;
-                }
-                throw new ServletException(cause);
-            } finally {
-                WAITING_REFRESHES.decrementAndGet();
             }
-            shared.writeTo(resp);
+            result.writeTo(resp);
             return;
         }
-
-        CapturedResponse result;
-        try {
-            CapturedResponse.Recorder recorder = new CapturedResponse.Recorder(resp);
-            handleNonRotatingRefreshWithLock(req, recorder, appIdentifier, storage, oauthClient,
-                    externalRefreshToken, formFields, headers, iss, accessTokenUpdate, idTokenUpdate,
-                    useDynamicKey);
-            result = recorder.capture();
-        } catch (IOException | ServletException | RuntimeException | Error e) {
-            IN_FLIGHT_REFRESHES.remove(key, mine);
-            mine.completeExceptionally(e);
-            throw e;
-        }
-        IN_FLIGHT_REFRESHES.remove(key, mine);
-        mine.complete(result);
-        result.writeTo(resp);
     }
 
     /**
@@ -504,18 +520,24 @@ public class OAuthTokenAPI extends WebserverAPI {
      * transaction at a time, holding the connection during Hydra HTTP calls cannot exhaust
      * the connection pool.</p>
      *
-     * <p>The JVM lock is waited on for at most {@link #refreshLockWaitMillis}; a request that cannot get it in time
-     * answers {@code temporarily_unavailable} (503) without touching the database. The limit is per core: the request
+     * <p>The JVM lock is waited on until {@code deadlineNanos} (a {@link System#nanoTime} value,
+     * {@link #refreshLockWaitMillis} after the request arrived); a request that cannot get it in time returns
+     * {@code false} without writing a response or touching the database, and the caller answers
+     * {@code temporarily_unavailable} (503). The limit is per core: the request
      * holding the lock can still wait on the row lock while another core instance refreshes the same token. That wait
      * is not limited by time, but at most one request per instance can be queued on the row.</p>
      *
      * <p>For non-SQL storage backends the JVM lock alone is used (no DB-level locking).</p>
+     *
+     * @return {@code true} if the refresh ran and wrote its response; {@code false} if the lock was not acquired in
+     *         time
      */
-    private void handleNonRotatingRefreshWithLock(
+    private boolean handleNonRotatingRefreshWithLock(
             HttpServletRequest req, HttpServletResponse resp,
             AppIdentifier appIdentifier, Storage storage, OAuthClient oauthClient,
             String externalRefreshToken, Map<String, String> formFields, Map<String, String> headers,
-            String iss, JsonObject accessTokenUpdate, JsonObject idTokenUpdate, boolean useDynamicKey)
+            String iss, JsonObject accessTokenUpdate, JsonObject idTokenUpdate, boolean useDynamicKey,
+            long deadlineNanos)
             throws IOException, ServletException {
 
         String lockKey = appIdentifier.getAppId() + ":" + externalRefreshToken;
@@ -529,7 +551,7 @@ public class OAuthTokenAPI extends WebserverAPI {
         boolean acquired;
         WAITING_REFRESHES.incrementAndGet();
         try {
-            acquired = lock.tryLock(refreshLockWaitMillis, TimeUnit.MILLISECONDS);
+            acquired = lock.tryLock(deadlineNanos - System.nanoTime(), TimeUnit.NANOSECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new ServletException(e);
@@ -539,8 +561,7 @@ public class OAuthTokenAPI extends WebserverAPI {
         if (!acquired) {
             // Fail fast instead of queuing without bound. This request never enters the DB transaction, so each core
             // queues at most its lock holder on the FOR UPDATE row lock below (that wait is not covered by the limit).
-            respondRefreshBusy(resp, appIdentifier, externalRefreshToken);
-            return;
+            return false;
         }
         try {
             if (storage instanceof OAuthSQLStorage) {
@@ -553,6 +574,7 @@ public class OAuthTokenAPI extends WebserverAPI {
         } finally {
             lock.unlock();
         }
+        return true;
     }
 
     /**

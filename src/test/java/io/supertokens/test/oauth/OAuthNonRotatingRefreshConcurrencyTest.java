@@ -413,6 +413,45 @@ public class OAuthNonRotatingRefreshConcurrencyTest {
         stop(process);
     }
 
+    /**
+     * A follower whose leader is still waiting for the token's lock is not failed by the leader's lock timeout: the
+     * leader's limit runs from its own arrival, not the follower's. The follower keeps its own limit and gets the lock
+     * when it frees within that limit.
+     */
+    @Test
+    public void followerIsNotFailedByItsLeadersLockTimeout() throws Exception {
+        TestingProcessManager.TestingProcess process = startWithNonRotatingSession();
+        Main main = process.getProcess();
+        installProvider(false, 3000);
+
+        // A different refresh of the token (another scope) holds the lock inside its exchange.
+        CompletableFuture<JsonObject> holder = refreshAsync(main, refreshRequestBody(CLIENT_SECRET, "openid"));
+        assertTrue("the first refresh never reached the provider exchange",
+                provider.firstExchangeEntered.await(20, TimeUnit.SECONDS));
+
+        // The leader queues on the lock; an identical follower attaches to it 2 s later.
+        CompletableFuture<JsonObject> leader = refreshAsync(main, refreshRequestBody());
+        awaitWaitingRefreshes(1);
+        Thread.sleep(2000);
+        long followerStart = System.nanoTime();
+        CompletableFuture<JsonObject> follower = refreshAsync(main, refreshRequestBody());
+        awaitWaitingRefreshes(2);
+
+        JsonObject led = leader.get(20, TimeUnit.SECONDS);
+        assertEquals("the leader times out on the lock", 503, led.get("statusCode").getAsInt());
+
+        // The lock frees about 1 s into the follower's 3 s limit.
+        provider.releaseFirstExchange.countDown();
+        assertEquals("OK", holder.get(20, TimeUnit.SECONDS).get("status").getAsString());
+
+        JsonObject response = follower.get(20, TimeUnit.SECONDS);
+        long waitedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - followerStart);
+        assertEquals("the follower answered after " + waitedMillis + " ms with " + response, "OK",
+                response.get("status").getAsString());
+        assertEquals("the follower must make its own exchange once it has the lock", 2, provider.exchanges.get());
+        stop(process);
+    }
+
     /** When the in-flight refresh fails, its followers fail the same way instead of retrying the exchange. */
     @Test
     public void followersGetTheFailureOfTheInFlightRefresh() throws Exception {
