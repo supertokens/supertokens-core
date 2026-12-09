@@ -65,8 +65,12 @@ import java.security.NoSuchAlgorithmException;
 import java.security.spec.InvalidKeySpecException;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantLock;
 
 public class OAuthTokenAPI extends WebserverAPI {
@@ -93,6 +97,14 @@ public class OAuthTokenAPI extends WebserverAPI {
      * tests can shorten it.
      */
     public static volatile long refreshLockWaitMillis = 5000;
+
+    /**
+     * Non-rotating refreshes in flight, keyed by a hash of everything the request sends (see
+     * {@link #sharedRefreshKey}). A request identical to one in flight waits for that one's result instead of doing
+     * its own exchange. Entries live only while their request runs; nothing is cached after it ends.
+     */
+    private static final ConcurrentHashMap<String, CompletableFuture<CapturedResponse>> IN_FLIGHT_REFRESHES =
+            new ConcurrentHashMap<>();
 
     public OAuthTokenAPI(Main main) {
         super(main, RECIPE_ID.OAUTH.toString());
@@ -175,7 +187,7 @@ public class OAuthTokenAPI extends WebserverAPI {
                 // Non-rotating refresh: serialize at the DB level so concurrent requests from
                 // multiple core instances all succeed by taking turns on the same row lock.
                 if (!oauthClient.enableRefreshTokenRotation) {
-                    handleNonRotatingRefreshWithLock(req, resp, appIdentifier, storage, oauthClient,
+                    handleNonRotatingRefreshShared(req, resp, appIdentifier, storage, oauthClient,
                             inputRefreshToken, formFields, headers, iss, accessTokenUpdate, idTokenUpdate,
                             useDynamicKey);
                     return;
@@ -340,6 +352,124 @@ public class OAuthTokenAPI extends WebserverAPI {
     }
 
     /**
+     * Shares one non-rotating refresh between identical requests in flight at the same time.
+     *
+     * <p>The first request (the leader) runs {@link #handleNonRotatingRefreshWithLock} into a recorder and then
+     * writes the recorded response to its own client. A request with the same {@link #sharedRefreshKey} that arrives
+     * while the leader runs waits for the leader's response (or exception) and gets a copy of it, instead of taking
+     * the lock and doing its own provider exchange. So identical concurrent requests cost one exchange and get the same
+     * tokens. A waiting request gives up after {@link #refreshLockWaitMillis} with {@code temporarily_unavailable}
+     * (503), like a request that cannot get the lock.</p>
+     *
+     * <p>The key covers every input of the request, credentials included: the provider authenticates the client, so a
+     * request may only receive a result it would have got itself. A request that differs in anything (another client
+     * secret, scope or token payload update) is not shared and queues on the token's lock as before. The leader's
+     * entry is removed before its result is published, so no result is reused once its request has ended.</p>
+     */
+    private void handleNonRotatingRefreshShared(
+            HttpServletRequest req, HttpServletResponse resp,
+            AppIdentifier appIdentifier, Storage storage, OAuthClient oauthClient,
+            String externalRefreshToken, Map<String, String> formFields, Map<String, String> headers,
+            String iss, JsonObject accessTokenUpdate, JsonObject idTokenUpdate, boolean useDynamicKey)
+            throws IOException, ServletException {
+
+        String key = sharedRefreshKey(appIdentifier, formFields, headers, iss, accessTokenUpdate, idTokenUpdate,
+                useDynamicKey);
+        CompletableFuture<CapturedResponse> mine = new CompletableFuture<>();
+        CompletableFuture<CapturedResponse> inFlight = IN_FLIGHT_REFRESHES.putIfAbsent(key, mine);
+
+        if (inFlight != null) {
+            Logging.debug(main, appIdentifier.getAsPublicTenantIdentifier(),
+                    "OAuth non-rotating refresh: identical refresh of token ...'" + tokenSuffix(externalRefreshToken)
+                            + "' in flight — sharing its result");
+            CapturedResponse shared;
+            try {
+                shared = inFlight.get(refreshLockWaitMillis, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException e) {
+                respondRefreshBusy(resp, appIdentifier, externalRefreshToken);
+                return;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new ServletException(e);
+            } catch (ExecutionException e) {
+                // The leader failed: fail the same way it did.
+                Throwable cause = e.getCause();
+                if (cause instanceof ServletException) {
+                    throw (ServletException) cause;
+                }
+                if (cause instanceof IOException) {
+                    throw (IOException) cause;
+                }
+                if (cause instanceof RuntimeException) {
+                    throw (RuntimeException) cause;
+                }
+                if (cause instanceof Error) {
+                    throw (Error) cause;
+                }
+                throw new ServletException(cause);
+            }
+            shared.writeTo(resp);
+            return;
+        }
+
+        CapturedResponse result;
+        try {
+            CapturedResponse.Recorder recorder = new CapturedResponse.Recorder(resp);
+            handleNonRotatingRefreshWithLock(req, recorder, appIdentifier, storage, oauthClient,
+                    externalRefreshToken, formFields, headers, iss, accessTokenUpdate, idTokenUpdate,
+                    useDynamicKey);
+            result = recorder.capture();
+        } catch (IOException | ServletException | RuntimeException | Error e) {
+            IN_FLIGHT_REFRESHES.remove(key, mine);
+            mine.completeExceptionally(e);
+            throw e;
+        }
+        IN_FLIGHT_REFRESHES.remove(key, mine);
+        mine.complete(result);
+        result.writeTo(resp);
+    }
+
+    /**
+     * Identifies a refresh request by everything it sends to the core: app, refresh token, client credentials (body
+     * fields and Authorization header), scope and other form fields, issuer, token payload updates and signing key
+     * choice. Two requests with equal keys would make the same provider exchange as the same client, so they may share
+     * its result. Hashed so the map holds no tokens or secrets. Unequal serialisations of equal inputs only stop a
+     * request from being shared, never make two different requests share.
+     */
+    private static String sharedRefreshKey(AppIdentifier appIdentifier, Map<String, String> formFields,
+                                           Map<String, String> headers, String iss, JsonObject accessTokenUpdate,
+                                           JsonObject idTokenUpdate, boolean useDynamicKey) throws ServletException {
+        JsonObject key = new JsonObject();
+        key.addProperty("connectionUriDomain", appIdentifier.getConnectionUriDomain());
+        key.addProperty("appId", appIdentifier.getAppId());
+        JsonObject form = new JsonObject();
+        new TreeMap<>(formFields).forEach(form::addProperty);
+        key.add("formFields", form);
+        JsonObject headerJson = new JsonObject();
+        new TreeMap<>(headers).forEach(headerJson::addProperty);
+        key.add("headers", headerJson);
+        key.addProperty("iss", iss);
+        key.add("accessTokenUpdate", accessTokenUpdate);
+        key.add("idTokenUpdate", idTokenUpdate);
+        key.addProperty("useDynamicKey", useDynamicKey);
+        try {
+            return Utils.hashSHA256(key.toString());
+        } catch (NoSuchAlgorithmException e) {
+            throw new ServletException(e);
+        }
+    }
+
+    private void respondRefreshBusy(HttpServletResponse resp, AppIdentifier appIdentifier,
+                                    String externalRefreshToken) throws IOException {
+        Logging.warn(main, appIdentifier.getAsPublicTenantIdentifier(),
+                "OAuth non-rotating refresh: gave up waiting " + refreshLockWaitMillis
+                        + " ms for another refresh of token ...'" + tokenSuffix(externalRefreshToken)
+                        + "' — the client is refreshing this token faster than it can be served");
+        OAuthProxyHelper.handleOAuthAPIException(resp, new OAuthAPIException("temporarily_unavailable",
+                "Another refresh of this token is in progress. Retry later.", 503));
+    }
+
+    /**
      * Handles a non-rotating OAuth refresh token exchange with a two-layer mutex:
      *
      * <ol>
@@ -385,12 +515,7 @@ public class OAuthTokenAPI extends WebserverAPI {
         if (!acquired) {
             // Fail fast instead of queuing without bound. Since this request never enters the DB transaction, the
             // FOR UPDATE row lock below is also waited on by at most one request per core instance.
-            Logging.warn(main, appIdentifier.getAsPublicTenantIdentifier(),
-                    "OAuth non-rotating refresh: gave up waiting " + refreshLockWaitMillis
-                            + " ms for the lock of token ...'" + tokenSuffix(externalRefreshToken)
-                            + "' — the client is refreshing this token faster than it can be served");
-            OAuthProxyHelper.handleOAuthAPIException(resp, new OAuthAPIException("temporarily_unavailable",
-                    "Another refresh of this token is in progress. Retry later.", 503));
+            respondRefreshBusy(resp, appIdentifier, externalRefreshToken);
             return;
         }
         try {

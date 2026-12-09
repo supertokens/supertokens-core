@@ -7,8 +7,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [12.5.2]
 
-- A non-rotating OAuth refresh (`POST /recipe/oauth/token`) waits at most 5 seconds for another refresh of the same
-  token to finish, then answers `temporarily_unavailable` (`statusCode` 503) instead of queuing without limit.
+- Non-rotating OAuth refreshes (`POST /recipe/oauth/token`) of one token: identical requests in flight at the same
+  time share one exchange and get the same tokens; a request waits at most 5 seconds, then answers
+  `temporarily_unavailable` (`statusCode` 503) instead of queuing without limit.
 
 ## [12.5.1]
 
