@@ -79,8 +79,26 @@ public class OAuthNonRotatingRefreshConcurrencyTest {
         Utils.reset();
     }
 
+    /** The provider stub of the running test, and every refresh it started in the background. */
+    private Provider provider;
+    private final List<CompletableFuture<JsonObject>> started = new CopyOnWriteArrayList<>();
+
+    /**
+     * Releases the stub and waits for every background refresh to end before removing the stub, also when an
+     * assertion failed midway, so no request outlives its test or reaches a real provider.
+     */
     @After
     public void restore() {
+        if (provider != null) {
+            provider.releaseFirstExchange.countDown();
+        }
+        for (CompletableFuture<JsonObject> request : started) {
+            try {
+                request.get(30, TimeUnit.SECONDS);
+            } catch (Exception ignored) {
+                // its outcome was asserted (or the test already failed); only its end matters here
+            }
+        }
         OAuth.doOAuthProxyFormPOSTTestHook = null;
         OAuthTokenAPI.refreshLockWaitMillis = 5000;
     }
@@ -200,22 +218,46 @@ public class OAuthNonRotatingRefreshConcurrencyTest {
         return process;
     }
 
-    private static CompletableFuture<JsonObject> refreshAsync(Main main, JsonObject body) {
-        return CompletableFuture.supplyAsync(() -> {
+    private Provider installProvider(boolean failFirstExchange, long refreshLockWaitMillis) {
+        provider = new Provider();
+        provider.failFirstExchange = failFirstExchange;
+        OAuth.doOAuthProxyFormPOSTTestHook = provider.hook();
+        OAuthTokenAPI.refreshLockWaitMillis = refreshLockWaitMillis;
+        return provider;
+    }
+
+    private CompletableFuture<JsonObject> refreshAsync(Main main, JsonObject body) {
+        CompletableFuture<JsonObject> request = CompletableFuture.supplyAsync(() -> {
             try {
                 return OAuthAPIHelper.token(main, body);
             } catch (Exception e) {
                 throw new RuntimeException(e);
             }
         });
+        started.add(request);
+        return request;
     }
 
     /** Starts the first refresh and waits until it is inside the provider exchange, holding the token's lock. */
-    private static CompletableFuture<JsonObject> startHolder(Main main, Provider provider) throws Exception {
+    private CompletableFuture<JsonObject> startHolder(Main main) throws Exception {
         CompletableFuture<JsonObject> holder = refreshAsync(main, refreshRequestBody());
         assertTrue("the first refresh never reached the provider exchange",
                 provider.firstExchangeEntered.await(20, TimeUnit.SECONDS));
         return holder;
+    }
+
+    /**
+     * Waits until the core reports {@code count} refreshes waiting, for the lock or for a shared result, so a test
+     * only releases the holder once the other requests are really queued behind it.
+     */
+    private static void awaitWaitingRefreshes(int count) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 20000;
+        while (OAuthTokenAPI.waitingRefreshesForTesting() < count) {
+            if (System.currentTimeMillis() > deadline) {
+                fail("expected " + count + " waiting refreshes, saw " + OAuthTokenAPI.waitingRefreshesForTesting());
+            }
+            Thread.sleep(10);
+        }
     }
 
     private static void stop(TestingProcessManager.TestingProcess process) throws Exception {
@@ -231,36 +273,30 @@ public class OAuthNonRotatingRefreshConcurrencyTest {
     public void identicalConcurrentRefreshesShareOneExchange() throws Exception {
         TestingProcessManager.TestingProcess process = startWithNonRotatingSession();
         Main main = process.getProcess();
-        Provider provider = new Provider();
-        OAuth.doOAuthProxyFormPOSTTestHook = provider.hook();
-        OAuthTokenAPI.refreshLockWaitMillis = 10000;
+        installProvider(false, 10000);
 
-        try {
-            CompletableFuture<JsonObject> holder = startHolder(main, provider);
-            List<CompletableFuture<JsonObject>> followers = new ArrayList<>();
-            for (int i = 0; i < 5; i++) {
-                followers.add(refreshAsync(main, refreshRequestBody()));
-            }
-            Thread.sleep(500); // let the followers attach to the in-flight refresh
-            for (CompletableFuture<JsonObject> follower : followers) {
-                assertFalse("a follower must wait for the in-flight refresh", follower.isDone());
-            }
-            provider.releaseFirstExchange.countDown();
-
-            JsonObject held = holder.get(20, TimeUnit.SECONDS);
-            assertEquals("OK", held.get("status").getAsString());
-            String accessToken = held.get("access_token").getAsString();
-            for (CompletableFuture<JsonObject> follower : followers) {
-                JsonObject response = follower.get(20, TimeUnit.SECONDS);
-                assertEquals("OK", response.get("status").getAsString());
-                assertEquals("a follower must get the in-flight refresh's tokens", accessToken,
-                        response.get("access_token").getAsString());
-            }
-            assertEquals("identical concurrent refreshes must make one provider exchange", 1,
-                    provider.exchanges.get());
-        } finally {
-            provider.releaseFirstExchange.countDown();
+        CompletableFuture<JsonObject> holder = startHolder(main);
+        List<CompletableFuture<JsonObject>> followers = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            followers.add(refreshAsync(main, refreshRequestBody()));
         }
+        awaitWaitingRefreshes(5); // every follower is attached to the in-flight refresh
+        for (CompletableFuture<JsonObject> follower : followers) {
+            assertFalse("a follower must wait for the in-flight refresh", follower.isDone());
+        }
+        provider.releaseFirstExchange.countDown();
+
+        JsonObject held = holder.get(20, TimeUnit.SECONDS);
+        assertEquals("OK", held.get("status").getAsString());
+        String accessToken = held.get("access_token").getAsString();
+        for (CompletableFuture<JsonObject> follower : followers) {
+            JsonObject response = follower.get(20, TimeUnit.SECONDS);
+            assertEquals("OK", response.get("status").getAsString());
+            assertEquals("a follower must get the in-flight refresh's tokens", accessToken,
+                    response.get("access_token").getAsString());
+        }
+        assertEquals("identical concurrent refreshes must make one provider exchange", 1,
+                provider.exchanges.get());
         stop(process);
     }
 
@@ -272,28 +308,22 @@ public class OAuthNonRotatingRefreshConcurrencyTest {
     public void refreshWithAnotherClientSecretIsNotShared() throws Exception {
         TestingProcessManager.TestingProcess process = startWithNonRotatingSession();
         Main main = process.getProcess();
-        Provider provider = new Provider();
-        OAuth.doOAuthProxyFormPOSTTestHook = provider.hook();
-        OAuthTokenAPI.refreshLockWaitMillis = 10000;
+        installProvider(false, 10000);
 
-        try {
-            CompletableFuture<JsonObject> holder = startHolder(main, provider);
-            CompletableFuture<JsonObject> other = refreshAsync(main, refreshRequestBody("another-secret", null));
-            Thread.sleep(300);
-            assertFalse(other.isDone());
-            provider.releaseFirstExchange.countDown();
+        CompletableFuture<JsonObject> holder = startHolder(main);
+        CompletableFuture<JsonObject> other = refreshAsync(main, refreshRequestBody("another-secret", null));
+        awaitWaitingRefreshes(1); // queued on the token's lock
+        assertFalse(other.isDone());
+        provider.releaseFirstExchange.countDown();
 
-            JsonObject held = holder.get(20, TimeUnit.SECONDS);
-            JsonObject response = other.get(20, TimeUnit.SECONDS);
-            assertEquals("OK", held.get("status").getAsString());
-            assertEquals("OK", response.get("status").getAsString()); // the stub accepts any secret
-            assertEquals(2, provider.exchanges.get());
-            assertEquals("the second request must reach the provider with its own secret", "another-secret",
-                    provider.exchangedClientSecrets.get(1));
-            assertNotEquals(held.get("access_token").getAsString(), response.get("access_token").getAsString());
-        } finally {
-            provider.releaseFirstExchange.countDown();
-        }
+        JsonObject held = holder.get(20, TimeUnit.SECONDS);
+        JsonObject response = other.get(20, TimeUnit.SECONDS);
+        assertEquals("OK", held.get("status").getAsString());
+        assertEquals("OK", response.get("status").getAsString()); // the stub accepts any secret
+        assertEquals(2, provider.exchanges.get());
+        assertEquals("the second request must reach the provider with its own secret", "another-secret",
+                provider.exchangedClientSecrets.get(1));
+        assertNotEquals(held.get("access_token").getAsString(), response.get("access_token").getAsString());
         stop(process);
     }
 
@@ -302,34 +332,28 @@ public class OAuthNonRotatingRefreshConcurrencyTest {
     public void followerGivesUpAfterTheLimitWith503() throws Exception {
         TestingProcessManager.TestingProcess process = startWithNonRotatingSession();
         Main main = process.getProcess();
-        Provider provider = new Provider();
-        OAuth.doOAuthProxyFormPOSTTestHook = provider.hook();
-        OAuthTokenAPI.refreshLockWaitMillis = 500;
+        installProvider(false, 500);
 
-        try {
-            CompletableFuture<JsonObject> holder = startHolder(main, provider);
+        CompletableFuture<JsonObject> holder = startHolder(main);
 
-            long start = System.nanoTime();
-            JsonObject follower = OAuthAPIHelper.token(main, refreshRequestBody());
-            long waitedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        long start = System.nanoTime();
+        JsonObject follower = OAuthAPIHelper.token(main, refreshRequestBody());
+        long waitedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
 
-            assertEquals("OAUTH_ERROR", follower.get("status").getAsString());
-            assertEquals("temporarily_unavailable", follower.get("error").getAsString());
-            assertEquals(503, follower.get("statusCode").getAsInt());
-            assertTrue("answered after " + waitedMillis + " ms, before the 500 ms limit", waitedMillis >= 500);
-            assertTrue("answered after " + waitedMillis + " ms; it must not wait for the holder", waitedMillis < 4000);
-            assertEquals(1, provider.exchanges.get());
+        assertEquals("OAUTH_ERROR", follower.get("status").getAsString());
+        assertEquals("temporarily_unavailable", follower.get("error").getAsString());
+        assertEquals(503, follower.get("statusCode").getAsInt());
+        assertTrue("answered after " + waitedMillis + " ms, before the 500 ms limit", waitedMillis >= 500);
+        assertTrue("answered after " + waitedMillis + " ms; it must not wait for the holder", waitedMillis < 4000);
+        assertEquals(1, provider.exchanges.get());
 
-            provider.releaseFirstExchange.countDown();
-            assertEquals("OK", holder.get(20, TimeUnit.SECONDS).get("status").getAsString());
+        provider.releaseFirstExchange.countDown();
+        assertEquals("OK", holder.get(20, TimeUnit.SECONDS).get("status").getAsString());
 
-            // Results are not kept once their request has ended: a later identical refresh makes its own exchange.
-            JsonObject after = OAuthAPIHelper.token(main, refreshRequestBody());
-            assertEquals("OK", after.get("status").getAsString());
-            assertEquals(2, provider.exchanges.get());
-        } finally {
-            provider.releaseFirstExchange.countDown();
-        }
+        // Results are not kept once their request has ended: a later identical refresh makes its own exchange.
+        JsonObject after = OAuthAPIHelper.token(main, refreshRequestBody());
+        assertEquals("OK", after.get("status").getAsString());
+        assertEquals(2, provider.exchanges.get());
         stop(process);
     }
 
@@ -341,30 +365,24 @@ public class OAuthNonRotatingRefreshConcurrencyTest {
     public void differentRefreshThatCannotGetTheLockInTimeFailsWith503() throws Exception {
         TestingProcessManager.TestingProcess process = startWithNonRotatingSession();
         Main main = process.getProcess();
-        Provider provider = new Provider();
-        OAuth.doOAuthProxyFormPOSTTestHook = provider.hook();
-        OAuthTokenAPI.refreshLockWaitMillis = 500;
+        installProvider(false, 500);
 
-        try {
-            CompletableFuture<JsonObject> holder = startHolder(main, provider);
+        CompletableFuture<JsonObject> holder = startHolder(main);
 
-            long start = System.nanoTime();
-            JsonObject other = OAuthAPIHelper.token(main, refreshRequestBody(CLIENT_SECRET, "openid"));
-            long waitedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        long start = System.nanoTime();
+        JsonObject other = OAuthAPIHelper.token(main, refreshRequestBody(CLIENT_SECRET, "openid"));
+        long waitedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
 
-            assertEquals("OAUTH_ERROR", other.get("status").getAsString());
-            assertEquals("temporarily_unavailable", other.get("error").getAsString());
-            assertEquals(503, other.get("statusCode").getAsInt());
-            assertTrue("answered after " + waitedMillis + " ms, before the 500 ms limit", waitedMillis >= 500);
-            assertTrue("answered after " + waitedMillis + " ms; it must not wait for the holder", waitedMillis < 4000);
-            assertEquals("a refresh that timed out on the lock must not reach the provider", 1,
-                    provider.exchanges.get());
+        assertEquals("OAUTH_ERROR", other.get("status").getAsString());
+        assertEquals("temporarily_unavailable", other.get("error").getAsString());
+        assertEquals(503, other.get("statusCode").getAsInt());
+        assertTrue("answered after " + waitedMillis + " ms, before the 500 ms limit", waitedMillis >= 500);
+        assertTrue("answered after " + waitedMillis + " ms; it must not wait for the holder", waitedMillis < 4000);
+        assertEquals("a refresh that timed out on the lock must not reach the provider", 1,
+                provider.exchanges.get());
 
-            provider.releaseFirstExchange.countDown();
-            assertEquals("OK", holder.get(20, TimeUnit.SECONDS).get("status").getAsString());
-        } finally {
-            provider.releaseFirstExchange.countDown();
-        }
+        provider.releaseFirstExchange.countDown();
+        assertEquals("OK", holder.get(20, TimeUnit.SECONDS).get("status").getAsString());
         stop(process);
     }
 
@@ -373,23 +391,17 @@ public class OAuthNonRotatingRefreshConcurrencyTest {
     public void differentRefreshThatGetsTheLockWithinTheLimitSucceeds() throws Exception {
         TestingProcessManager.TestingProcess process = startWithNonRotatingSession();
         Main main = process.getProcess();
-        Provider provider = new Provider();
-        OAuth.doOAuthProxyFormPOSTTestHook = provider.hook();
-        OAuthTokenAPI.refreshLockWaitMillis = 10000;
+        installProvider(false, 10000);
 
-        try {
-            CompletableFuture<JsonObject> holder = startHolder(main, provider);
-            CompletableFuture<JsonObject> other = refreshAsync(main, refreshRequestBody(CLIENT_SECRET, "openid"));
-            Thread.sleep(300);
-            assertFalse("the other refresh must queue while the holder has the lock", other.isDone());
-            provider.releaseFirstExchange.countDown();
+        CompletableFuture<JsonObject> holder = startHolder(main);
+        CompletableFuture<JsonObject> other = refreshAsync(main, refreshRequestBody(CLIENT_SECRET, "openid"));
+        awaitWaitingRefreshes(1); // queued on the token's lock
+        assertFalse("the other refresh must queue while the holder has the lock", other.isDone());
+        provider.releaseFirstExchange.countDown();
 
-            assertEquals("OK", holder.get(20, TimeUnit.SECONDS).get("status").getAsString());
-            assertEquals("OK", other.get(20, TimeUnit.SECONDS).get("status").getAsString());
-            assertEquals(2, provider.exchanges.get());
-        } finally {
-            provider.releaseFirstExchange.countDown();
-        }
+        assertEquals("OK", holder.get(20, TimeUnit.SECONDS).get("status").getAsString());
+        assertEquals("OK", other.get(20, TimeUnit.SECONDS).get("status").getAsString());
+        assertEquals(2, provider.exchanges.get());
         stop(process);
     }
 
@@ -398,24 +410,17 @@ public class OAuthNonRotatingRefreshConcurrencyTest {
     public void followersGetTheFailureOfTheInFlightRefresh() throws Exception {
         TestingProcessManager.TestingProcess process = startWithNonRotatingSession();
         Main main = process.getProcess();
-        Provider provider = new Provider();
-        provider.failFirstExchange = true;
-        OAuth.doOAuthProxyFormPOSTTestHook = provider.hook();
-        OAuthTokenAPI.refreshLockWaitMillis = 10000;
+        installProvider(true, 10000);
 
-        try {
-            CompletableFuture<JsonObject> holder = startHolder(main, provider);
-            CompletableFuture<JsonObject> follower = refreshAsync(main, refreshRequestBody());
-            Thread.sleep(300);
-            assertFalse(follower.isDone());
-            provider.releaseFirstExchange.countDown();
+        CompletableFuture<JsonObject> holder = startHolder(main);
+        CompletableFuture<JsonObject> follower = refreshAsync(main, refreshRequestBody());
+        awaitWaitingRefreshes(1); // attached to the in-flight refresh
+        assertFalse(follower.isDone());
+        provider.releaseFirstExchange.countDown();
 
-            assertEquals(500, statusCodeOfFailure(holder));
-            assertEquals(500, statusCodeOfFailure(follower));
-            assertEquals("a follower must not retry the failed exchange", 1, provider.exchanges.get());
-        } finally {
-            provider.releaseFirstExchange.countDown();
-        }
+        assertEquals(500, statusCodeOfFailure(holder));
+        assertEquals(500, statusCodeOfFailure(follower));
+        assertEquals("a follower must not retry the failed exchange", 1, provider.exchanges.get());
         stop(process);
     }
 

@@ -71,6 +71,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 
 public class OAuthTokenAPI extends WebserverAPI {
@@ -90,13 +91,29 @@ public class OAuthTokenAPI extends WebserverAPI {
             new ConcurrentHashMap<>();
 
     /**
-     * How long a non-rotating refresh waits for its token's lock before failing with {@code temporarily_unavailable}
-     * (503). Each request holds the lock for a few OAuth provider round-trips, so without a bound a client that
-     * refreshes one token faster than that builds a queue that outlives the callers' own timeouts: requests run after
-     * their client has gone, each holding a webserver thread. Kept below common 10 s proxy timeouts. Not final so
-     * tests can shorten it.
+     * How long a non-rotating refresh waits, on this core, for its token's lock or for an identical refresh in flight
+     * before failing with {@code temporarily_unavailable} (503). Each request holds the lock for a few OAuth provider
+     * round-trips, so without a bound a client that refreshes one token faster than that builds a queue that outlives
+     * the callers' own timeouts: requests run after their client has gone, each holding a webserver thread. Kept below
+     * common 10 s proxy timeouts. Not final so tests can change it.
+     *
+     * <p>This limits the wait inside one core only. A request that got the lock can still wait on the session's
+     * {@code FOR UPDATE} row lock while another core instance refreshes the same token; that wait is not covered by
+     * this limit. It is bounded by the number of instances instead, since each instance lets only its lock holder
+     * into the transaction.</p>
      */
     public static volatile long refreshLockWaitMillis = 5000;
+
+    /**
+     * Non-rotating refreshes currently waiting on this core, for a token's lock or for an identical refresh's result.
+     * Read by tests (see {@link #waitingRefreshesForTesting}) to know a request has really started waiting.
+     */
+    private static final AtomicInteger WAITING_REFRESHES = new AtomicInteger();
+
+    /** For tests: the number of non-rotating refreshes waiting for a lock or for a shared result right now. */
+    public static int waitingRefreshesForTesting() {
+        return WAITING_REFRESHES.get();
+    }
 
     /**
      * Non-rotating refreshes in flight, keyed by a hash of everything the request sends (see
@@ -383,6 +400,7 @@ public class OAuthTokenAPI extends WebserverAPI {
                     "OAuth non-rotating refresh: identical refresh of token ...'" + tokenSuffix(externalRefreshToken)
                             + "' in flight — sharing its result");
             CapturedResponse shared;
+            WAITING_REFRESHES.incrementAndGet();
             try {
                 shared = inFlight.get(refreshLockWaitMillis, TimeUnit.MILLISECONDS);
             } catch (TimeoutException e) {
@@ -407,6 +425,8 @@ public class OAuthTokenAPI extends WebserverAPI {
                     throw (Error) cause;
                 }
                 throw new ServletException(cause);
+            } finally {
+                WAITING_REFRESHES.decrementAndGet();
             }
             shared.writeTo(resp);
             return;
@@ -485,8 +505,9 @@ public class OAuthTokenAPI extends WebserverAPI {
      * the connection pool.</p>
      *
      * <p>The JVM lock is waited on for at most {@link #refreshLockWaitMillis}; a request that cannot get it in time
-     * answers {@code temporarily_unavailable} (503) without touching the database. That also bounds the DB lock wait,
-     * since at most one request per instance can be queued on the row.</p>
+     * answers {@code temporarily_unavailable} (503) without touching the database. The limit is per core: the request
+     * holding the lock can still wait on the row lock while another core instance refreshes the same token. That wait
+     * is not limited by time, but at most one request per instance can be queued on the row.</p>
      *
      * <p>For non-SQL storage backends the JVM lock alone is used (no DB-level locking).</p>
      */
@@ -506,15 +527,18 @@ public class OAuthTokenAPI extends WebserverAPI {
                             + tokenSuffix(externalRefreshToken) + "' — queuing");
         }
         boolean acquired;
+        WAITING_REFRESHES.incrementAndGet();
         try {
             acquired = lock.tryLock(refreshLockWaitMillis, TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new ServletException(e);
+        } finally {
+            WAITING_REFRESHES.decrementAndGet();
         }
         if (!acquired) {
-            // Fail fast instead of queuing without bound. Since this request never enters the DB transaction, the
-            // FOR UPDATE row lock below is also waited on by at most one request per core instance.
+            // Fail fast instead of queuing without bound. This request never enters the DB transaction, so each core
+            // queues at most its lock holder on the FOR UPDATE row lock below (that wait is not covered by the limit).
             respondRefreshBusy(resp, appIdentifier, externalRefreshToken);
             return;
         }
