@@ -47,6 +47,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -82,6 +84,11 @@ public class OAuthNonRotatingRefreshConcurrencyTest {
     /** The provider stub of the running test, and every refresh it started in the background. */
     private Provider provider;
     private final List<CompletableFuture<JsonObject>> started = new CopyOnWriteArrayList<>();
+    /**
+     * Runs the background refreshes. Each one blocks a thread on its HTTP call, so they need a thread each: the common
+     * ForkJoin pool has only (CPUs - 1) workers and would start some of them only after others had finished.
+     */
+    private final ExecutorService requestThreads = Executors.newCachedThreadPool();
 
     /**
      * Releases the stub and waits for every background refresh to end before removing the stub, also when an
@@ -99,6 +106,7 @@ public class OAuthNonRotatingRefreshConcurrencyTest {
                 // its outcome was asserted (or the test already failed); only its end matters here
             }
         }
+        requestThreads.shutdownNow();
         OAuth.doOAuthProxyFormPOSTTestHook = null;
         OAuthTokenAPI.refreshLockWaitMillis = 5000;
     }
@@ -233,7 +241,7 @@ public class OAuthNonRotatingRefreshConcurrencyTest {
             } catch (Exception e) {
                 throw new RuntimeException(e);
             }
-        });
+        }, requestThreads);
         started.add(request);
         return request;
     }
