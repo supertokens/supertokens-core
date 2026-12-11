@@ -721,6 +721,40 @@ public class RollupUserLastActiveTest {
         stopFixture(f);
     }
 
+    /**
+     * The representative is in the future after a skewed pass, and the backup was just chosen and holds a row
+     * from long ago (e.g. a pre-12.5.2 representative's). That row must not pull the start back up to the
+     * retention window: beyond the bounded re-fold limit the lookback applies.
+     */
+    @Test
+    public void aStaleNewBackupDoesNotMakeASkewedPassRefoldTheRetentionWindow() throws Exception {
+        TestFixture f = startFixture("t1", "t2");
+        TenantIdentifier backup = groupOf(f).get(1);
+
+        long now = System.currentTimeMillis();
+        setWatermark(f.storage, f.representative, now + 2 * DAY_MS);
+        setWatermark(f.storage, backup, now - 20 * DAY_MS);
+
+        // probe: long folded already, only a pass starting from the stale backup folds it again.
+        // recent: within the lookback, folded by the pass.
+        String probe = "rollup-stale-backup-probe";
+        String recent = "rollup-stale-backup-recent";
+        insertUserLastActiveEvent(f.storage, probe, now - 19 * DAY_MS);
+        insertUserLastActiveEvent(f.storage, recent, now - 30 * 60 * 1000L);
+
+        RollupDirtySignal.getInstance(f.main).markDirty(f.userPoolId);
+        f.cron.runOncePerStorageForTesting(f.representative, f.storage);
+        long afterPass = System.currentTimeMillis();
+
+        assertNull(getLastActive(f.storage, probe));
+        assertEquals(Long.valueOf(now - 30 * 60 * 1000L), getLastActive(f.storage, recent));
+        Long written = getWatermark(f.storage, backup);
+        assertNotNull(written);
+        assertTrue(written >= now && written <= afterPass);
+
+        stopFixture(f);
+    }
+
     // ---- fixture ----
 
     private static class TestFixture {
