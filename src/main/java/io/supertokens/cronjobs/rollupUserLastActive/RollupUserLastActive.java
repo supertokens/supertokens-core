@@ -84,8 +84,9 @@ import java.util.concurrent.ConcurrentHashMap;
  *   watermark was written in the transaction of a fold that covered the whole storage, so every one of them
  *   is a valid "folded up to here" point and the latest is the true progress. A watermark in the future
  *   (written by an instance whose clock ran ahead) is not taken at face value: under another tenant it is
- *   ignored and overwritten by the pass, since passes don't otherwise rewrite it and it would win once real
- *   time caught up with it; on the representative or the backup it stands for the latest pass, and if it is
+ *   overwritten by the pass, since passes don't otherwise rewrite it and it would win once real time caught up
+ *   with it, and counts only as progress up to the margin before it (or, further ahead, as a pass within the
+ *   lookback below); on the representative or the backup it stands for the latest pass, and if it is
  *   more than the margin ahead the pass works from {@link #FUTURE_WATERMARK_LOOKBACK_MS} before its run start
  *   instead of re-folding the retention window, or from the other row's stored value if that is earlier but
  *   within {@link #SKEWED_REFOLD_LIMIT_MS}. So skew beyond the margin can only make a pass miss activity
@@ -206,7 +207,9 @@ public class RollupUserLastActive extends CronTask {
 
             List<TenantIdentifier> group = getTenantsInSameUserPool(representative);
             TenantIdentifier backup = getWatermarkBackupTenant(group, representative);
-            // Other tenants' rows holding a watermark in the future: overwritten by the first folded slice.
+            // Other tenants' rows holding a watermark in the future: overwritten by the pass's last slice, with
+            // its run start, so they never move back to an earlier slice's end. A 12.5.1 instance still reads
+            // its own representative's row, which may be one of these.
             List<TenantIdentifier> futureRows = new ArrayList<>();
             Long watermark = getLatestWatermark(activeUsersStorage, group, representative, backup, runStart,
                     futureRows);
@@ -257,9 +260,11 @@ public class RollupUserLastActive extends CronTask {
                             activeUsersStorage.setKeyValue_Transaction(backup, con, WATERMARK_KEY,
                                     new KeyValueInfo(String.valueOf(to)));
                         }
-                        for (TenantIdentifier tenant : futureRows) {
-                            activeUsersStorage.setKeyValue_Transaction(tenant, con, WATERMARK_KEY,
-                                    new KeyValueInfo(String.valueOf(to)));
+                        if (to >= runStart) {
+                            for (TenantIdentifier tenant : futureRows) {
+                                activeUsersStorage.setKeyValue_Transaction(tenant, con, WATERMARK_KEY,
+                                        new KeyValueInfo(String.valueOf(to)));
+                            }
                         }
                     }
                     return AuditedResult.withoutAudit(null,
@@ -273,7 +278,6 @@ public class RollupUserLastActive extends CronTask {
                     // Leave the watermark where the last folded slice put it and stop this pass.
                     break;
                 }
-                futureRows.clear();
                 state.startupDone = true;
                 if (to >= runStart) {
                     caughtUp = true;
@@ -338,8 +342,13 @@ public class RollupUserLastActive extends CronTask {
      *   When both rows are in the future the guess is used, so a stale row of another tenant doesn't make
      *   every pass after a skewed one re-fold from that row.
      * - Under any other tenant, no pass rewrites it, so it would beat the real progress once real time came
-     *   within the margin of it and skip the activity in between. It is ignored, and the tenant is added to
-     *   futureRows for the pass to overwrite.
+     *   within the margin of it and skip the activity in between. The tenant is added to futureRows for the
+     *   pass to overwrite. Up to the margin ahead (clock drift between instances, or a 12.5.1 instance's pass
+     *   during a rolling upgrade, which writes only under its own representative), it counts as progress up
+     *   to the margin before it: the pass that wrote it ran at most the margin earlier and folded up to then.
+     *   Further ahead it says nothing about when its pass ran, so it is not used, but when there is no other
+     *   value, or only one older than SKEWED_REFOLD_LIMIT_MS, the pass works from the lookback guess rather
+     *   than re-folding the retention window.
      */
     private Long getLatestWatermark(ActiveUsersSQLStorage storage, List<TenantIdentifier> group,
                                     TenantIdentifier representative, TenantIdentifier backup, long runStart,
@@ -347,6 +356,7 @@ public class RollupUserLastActive extends CronTask {
         Long latest = null;
         boolean skewedRow = false;
         boolean believableRow = false;
+        boolean farFutureOrphan = false;
         for (TenantIdentifier tenant : group) {
             KeyValueInfo info = storage.getKeyValue(tenant, WATERMARK_KEY);
             if (info == null) {
@@ -367,10 +377,14 @@ public class RollupUserLastActive extends CronTask {
                 skewedRow = true;
                 continue;
             } else if (!rewrittenByEveryPass && value > runStart) {
-                Logging.warn(main, tenant, "Ignoring and overwriting a last-active rollup watermark in the "
-                        + "future: " + value + " (now: " + runStart + ")");
                 futureRows.add(tenant);
-                continue;
+                if (value > runStart + WINDOW_MARGIN_MS) {
+                    Logging.warn(main, tenant, "Ignoring and overwriting a last-active rollup watermark in the "
+                            + "future: " + value + " (now: " + runStart + ")");
+                    farFutureOrphan = true;
+                    continue;
+                }
+                value -= WINDOW_MARGIN_MS;
             }
             if (rewrittenByEveryPass) {
                 believableRow = true;
@@ -385,6 +399,9 @@ public class RollupUserLastActive extends CronTask {
                 return Math.min(guess, latest);
             }
             return latest == null ? guess : Math.max(guess, latest);
+        }
+        if (farFutureOrphan && (latest == null || latest < runStart - SKEWED_REFOLD_LIMIT_MS)) {
+            return runStart - FUTURE_WATERMARK_LOOKBACK_MS;
         }
         return latest;
     }

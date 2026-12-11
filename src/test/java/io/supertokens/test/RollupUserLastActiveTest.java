@@ -755,6 +755,74 @@ public class RollupUserLastActiveTest {
         stopFixture(f);
     }
 
+    /**
+     * Rolling upgrade from 12.5.1: an old-version instance writes the watermark only under its own (hash-order)
+     * representative, which to this version is just another tenant, and the representative and backup rows are
+     * still empty. Its clock runs a few seconds ahead of this instance's. That value is the storage's real
+     * progress: the pass must work from it rather than re-fold the retention window, and must overwrite it with
+     * its run start, not with an old slice end the old instance would then re-fold from.
+     */
+    @Test
+    public void aSlightlyFutureWatermarkUnderAnotherTenantIsTheStoragesProgress() throws Exception {
+        TestFixture f = startFixture("t1", "t2");
+        TenantIdentifier other = anotherTenantInTheStorage(f);
+
+        long now = System.currentTimeMillis();
+        setWatermark(f.storage, other, now + 30 * 1000L);
+
+        // probe: long folded already, only a pass falling back to now - retention folds it again.
+        // recent: after the old instance's pass would have, within the margin; folded by this pass.
+        String probe = "rollup-upgrade-probe";
+        String recent = "rollup-upgrade-recent";
+        insertUserLastActiveEvent(f.storage, probe, now - 20 * DAY_MS);
+        insertUserLastActiveEvent(f.storage, recent, now - 5 * 60 * 1000L);
+
+        RollupDirtySignal.getInstance(f.main).markDirty(f.userPoolId);
+        f.cron.runOncePerStorageForTesting(f.representative, f.storage);
+        long afterPass = System.currentTimeMillis();
+
+        assertNull(getLastActive(f.storage, probe));
+        assertEquals(Long.valueOf(now - 5 * 60 * 1000L), getLastActive(f.storage, recent));
+        Long orphan = getWatermark(f.storage, other);
+        assertNotNull(orphan);
+        assertTrue(orphan >= now && orphan <= afterPass);
+        Long written = getWatermark(f.storage, f.representative);
+        assertNotNull(written);
+        assertTrue(written >= now && written <= afterPass);
+
+        stopFixture(f);
+    }
+
+    /**
+     * The only stored value is far in the future under another tenant: it says nothing about when its pass ran,
+     * so it is not used, but the pass works from the bounded lookback instead of re-folding the retention window.
+     */
+    @Test
+    public void aFarFutureWatermarkUnderAnotherTenantAloneDoesNotRefoldTheRetentionWindow() throws Exception {
+        TestFixture f = startFixture("t1", "t2");
+        TenantIdentifier other = anotherTenantInTheStorage(f);
+
+        long now = System.currentTimeMillis();
+        setWatermark(f.storage, other, now + 2 * DAY_MS);
+
+        String probe = "rollup-far-orphan-probe";
+        String recent = "rollup-far-orphan-recent";
+        insertUserLastActiveEvent(f.storage, probe, now - 20 * DAY_MS);
+        insertUserLastActiveEvent(f.storage, recent, now - 30 * 60 * 1000L);
+
+        RollupDirtySignal.getInstance(f.main).markDirty(f.userPoolId);
+        f.cron.runOncePerStorageForTesting(f.representative, f.storage);
+        long afterPass = System.currentTimeMillis();
+
+        assertNull(getLastActive(f.storage, probe));
+        assertEquals(Long.valueOf(now - 30 * 60 * 1000L), getLastActive(f.storage, recent));
+        Long orphan = getWatermark(f.storage, other);
+        assertNotNull(orphan);
+        assertTrue(orphan >= now && orphan <= afterPass);
+
+        stopFixture(f);
+    }
+
     // ---- fixture ----
 
     private static class TestFixture {
