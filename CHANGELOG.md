@@ -579,7 +579,7 @@ CREATE TABLE IF NOT EXISTS saml_relay_state (
     tenant_id VARCHAR(64) NOT NULL DEFAULT 'public',
     relay_state VARCHAR(256) NOT NULL,
     client_id VARCHAR(256) NOT NULL,
-    state TEXT NOT NULL,
+    state TEXT,
     redirect_uri TEXT NOT NULL,
     created_at BIGINT NOT NULL,
     expires_at BIGINT NOT NULL,
