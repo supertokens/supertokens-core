@@ -626,10 +626,27 @@ public class StorageLayer extends ResourceDistributor.SingletonResource {
             }
         }
         for (String s : uniquePoolList.keySet()) {
-            result.add(uniquePoolList.get(s));
+            List<TenantIdentifier> group = uniquePoolList.get(s);
+            group.sort(REPRESENTATIVE_ORDER);
+            result.add(group);
         }
+        result.sort((a, b) -> REPRESENTATIVE_ORDER.compare(a.get(0), b.get(0)));
         return result;
     }
+
+    /*
+     * The order of the tenants in each group of getTenantsWithUniqueUserPoolId, and of the groups. Per-storage
+     * cronjobs run once per group with its first tenant as the representative, so this makes the representative
+     * predictable instead of depending on hash order: the public app's public tenant when the storage has it,
+     * otherwise the public tenant of the first app by name. It changes only when an app or tenant that sorts
+     * first is added to or removed from the storage.
+     */
+    public static final Comparator<TenantIdentifier> REPRESENTATIVE_ORDER = Comparator
+            .comparing(TenantIdentifier::getConnectionUriDomain)
+            .thenComparing(t -> !TenantIdentifier.DEFAULT_APP_ID.equals(t.getAppId()))
+            .thenComparing(TenantIdentifier::getAppId)
+            .thenComparing(t -> !TenantIdentifier.DEFAULT_TENANT_ID.equals(t.getTenantId()))
+            .thenComparing(TenantIdentifier::getTenantId);
 
     public static Storage[] getStoragesForApp(Main main, AppIdentifier appIdentifier)
             throws TenantOrAppNotFoundException {

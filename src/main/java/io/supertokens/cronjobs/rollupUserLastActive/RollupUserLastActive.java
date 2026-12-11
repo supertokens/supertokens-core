@@ -31,6 +31,7 @@ import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
 import io.supertokens.storageLayer.StorageLayer;
 import org.jetbrains.annotations.TestOnly;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -72,25 +73,44 @@ import java.util.concurrent.ConcurrentHashMap;
  *   concurrent instance holds its rollup lock returns {@code false}, and this pass then leaves the
  *   watermark where it was (re-arming the dirty flag) so the unfolded window is retried, rather than
  *   advancing past a window it never folded. The
- *   watermark lives in the key-value store under a reserved key, addressed via the representative tenant.
- *   Representative selection need not be stable across restarts or config reloads: if a different tenant
- *   in the same userPoolId group is picked, the prior watermark is merely orphaned and the next pass
- *   re-folds an idempotent window from the retention fallback — a heavier catch-up, never an incorrect
- *   result.
+ *   watermark lives in the key-value store under a reserved key, written via the representative tenant and
+ *   one backup tenant of the same storage (another app's tenant if there is one), so removing the
+ *   representative from the storage doesn't remove the storage's progress with it.
+ *   The representative is the first tenant of the storage's userPoolId group
+ *   ({@link StorageLayer#REPRESENTATIVE_ORDER}): the public app's public tenant when the storage has it. It
+ *   still changes when an app or tenant that sorts first is added to or removed from the storage, and
+ *   before 12.5.2 it was picked by hash order, so other tenants may hold an older or newer watermark. So a
+ *   pass reads the watermark of every tenant in the group and works from the latest one. Each stored
+ *   watermark was written in the transaction of a fold that covered the whole storage, so every one of them
+ *   is a valid "folded up to here" point and the latest is the true progress. A watermark in the future
+ *   (written by an instance whose clock ran ahead) is not taken at face value: under another tenant it is
+ *   overwritten by the pass, since passes don't otherwise rewrite it and it would win once real time caught up
+ *   with it, and counts only as progress up to the margin before it (further ahead it is used only when no
+ *   watermark is stored at all, as a pass within the lookback below); on the representative or the backup it
+ *   stands for the latest pass, and if it is more than the margin ahead the pass works from
+ *   {@link #FUTURE_WATERMARK_LOOKBACK_MS} before its run start instead of re-folding the retention window, or
+ *   from the other row's stored value if that is earlier, whatever its age: a costlier re-fold is preferred
+ *   to skipping activity. So skew beyond the margin can only make a pass miss activity committed after the
+ *   skewed pass's fold when no pass ran for longer than that lookback after it.
+ *   Reading only the representative's would restart a storage whose representative changed from that
+ *   tenant's stale watermark, or from {@code now - retention} if it has none: a re-fold of up to the whole
+ *   retention window, during which recent activity is not folded, and which on a large storage may not
+ *   finish at all, until unfolded activity ages out of retention and is lost.
  *   <li>On failure — or on a skipped fold — the dirty flag is re-armed so the next tick retries.
  * </ul>
  *
  * <p>Correctness does not depend on cross-instance coordination: the fold is idempotent
- * ({@code GREATEST} on conflict) and the watermark is last-writer-wins (it only ever widens the next
- * window). The storage layer's advisory lock — where supported — merely collapses redundant concurrent
- * work and is not a correctness requirement.
+ * ({@code GREATEST} on conflict), and a pass works from the latest believable watermark of the storage's
+ * tenants (an older value written by a concurrent pass only widens the next window). The storage layer's
+ * advisory lock — where supported — merely collapses redundant concurrent work and is not a correctness
+ * requirement.
  */
 public class RollupUserLastActive extends CronTask {
 
     public static final String RESOURCE_KEY = "io.supertokens.cronjobs.rollupUserLastActive.RollupUserLastActive";
 
     // Reserved key under which the per-storage fold watermark (a millisecond timestamp string) is stored in
-    // the key-value store, addressed via the representative tenant.
+    // the key-value store, addressed via the representative tenant and its backup.
     public static final String WATERMARK_KEY = "last_active_rollup_watermark";
 
     // How far behind the stored watermark each window reaches, to absorb clock skew and rows that became
@@ -98,6 +118,13 @@ public class RollupUserLastActive extends CronTask {
     // throttle). Comfortably larger than the 5-minute emit throttle; overlap is harmless because the fold
     // is idempotent.
     private static final long WINDOW_MARGIN_MS = 15 * 60 * 1000L;
+
+    // Where a pass starts when the representative's or the backup's watermark is more than the margin in the
+    // future, i.e. the latest pass ran on an instance whose clock is ahead. That pass folded everything up to
+    // when it ran, but its value doesn't say when that was; falling back to now - retention would re-fold the
+    // whole retention window after every such pass. Covers the hourly backstop, so nothing is missed as long
+    // as the skewed pass ran within the last hour, and keeps the window to about two slices.
+    static final long FUTURE_WATERMARK_LOOKBACK_MS = 60 * 60 * 1000L;
 
     // Every Nth tick folds unconditionally (ignoring the dirty flag) so a lost dirty signal — e.g. the only
     // instance that saw the activity dies before folding — cannot stall the projection indefinitely. With a
@@ -173,7 +200,14 @@ public class RollupUserLastActive extends CronTask {
             int retentionDays = Config.getConfig(representative, main).getActivityLogRetentionDays();
             long retentionMs = retentionDays * 24L * 60L * 60L * 1000L;
 
-            Long watermark = getWatermark(activeUsersStorage, representative);
+            List<TenantIdentifier> group = getTenantsInSameUserPool(representative);
+            TenantIdentifier backup = getWatermarkBackupTenant(group, representative);
+            // Other tenants' rows holding a watermark in the future: overwritten by the pass's last slice, with
+            // its run start, so they never move back to an earlier slice's end. A 12.5.1 instance still reads
+            // its own representative's row, which may be one of these.
+            List<TenantIdentifier> futureRows = new ArrayList<>();
+            Long watermark = getLatestWatermark(activeUsersStorage, group, representative, backup, runStart,
+                    futureRows);
             long windowStart = watermark == null
                     ? runStart - retentionMs
                     : Math.max(watermark - WINDOW_MARGIN_MS, runStart - retentionMs);
@@ -217,6 +251,16 @@ public class RollupUserLastActive extends CronTask {
                         // back MARGIN.
                         activeUsersStorage.setKeyValue_Transaction(representative, con, WATERMARK_KEY,
                                 new KeyValueInfo(String.valueOf(to)));
+                        if (backup != null) {
+                            activeUsersStorage.setKeyValue_Transaction(backup, con, WATERMARK_KEY,
+                                    new KeyValueInfo(String.valueOf(to)));
+                        }
+                        if (to >= runStart) {
+                            for (TenantIdentifier tenant : futureRows) {
+                                activeUsersStorage.setKeyValue_Transaction(tenant, con, WATERMARK_KEY,
+                                        new KeyValueInfo(String.valueOf(to)));
+                            }
+                        }
                     }
                     return AuditedResult.withoutAudit(null,
                             "The last-active rollup maintains a derived projection by folding existing "
@@ -275,11 +319,111 @@ public class RollupUserLastActive extends CronTask {
         return root == e ? rootText : e.getClass().getSimpleName() + " <- " + rootText;
     }
 
-    private Long getWatermark(ActiveUsersSQLStorage storage, TenantIdentifier representative)
-            throws Exception {
-        // A plain auto-committed read — no transaction needed just to fetch the watermark.
-        KeyValueInfo info = storage.getKeyValue(representative, WATERMARK_KEY);
-        return info == null ? null : Long.parseLong(info.value);
+    /*
+     * The latest watermark stored under any tenant of the storage's group (see the class comment), or null if
+     * none of them has one. Plain auto-committed reads, one per tenant: no transaction is needed just to fetch
+     * the watermark. A value that doesn't parse is skipped like a missing one, so one bad row can't stop the
+     * rollup. A value in the future was written by an instance whose clock ran ahead:
+     * - Under the representative or the backup, every pass rewrites it, so it is the latest pass's. Up to the
+     *   margin ahead it is used as it is, like any skew the margin absorbs. Further ahead it is replaced by
+     *   runStart - FUTURE_WATERMARK_LOOKBACK_MS: ignoring it would fall back to now - retention after every
+     *   pass of the skewed instance, and clamping it to the run start would skip whatever that pass didn't
+     *   fold. That substitute is a guess, unlike a stored value, so it never wins over stored progress: when
+     *   the other of the two rows holds a believable value (they differ only after the representative or
+     *   backup changed), the pass starts from the earlier of the guess and the latest believable value.
+     *   Starting early only re-folds (the fold is idempotent); starting late would skip unfolded activity, so
+     *   this holds whatever the stored value's age: a newly chosen row's old value costs a longer re-fold once,
+     *   which is preferred to losing activity.
+     *   When both rows are in the future the guess is used, so a stale row of another tenant doesn't make
+     *   every pass after a skewed one re-fold from that row.
+     * - Under any other tenant, no pass rewrites it, so it would beat the real progress once real time came
+     *   within the margin of it and skip the activity in between. The tenant is added to futureRows for the
+     *   pass to overwrite. Up to the margin ahead (clock drift between instances, or a 12.5.1 instance's pass
+     *   during a rolling upgrade, which writes only under its own representative), it counts as progress up
+     *   to the margin before it: the pass that wrote it ran at most the margin earlier and folded up to then.
+     *   Further ahead it says nothing about when its pass ran, so it is not used. Only when no watermark is
+     *   stored at all does the pass work from the lookback guess rather than re-fold the retention window:
+     *   stored progress of any age is kept, since a far-future value doesn't show that the activity after it
+     *   was folded.
+     */
+    private Long getLatestWatermark(ActiveUsersSQLStorage storage, List<TenantIdentifier> group,
+                                    TenantIdentifier representative, TenantIdentifier backup, long runStart,
+                                    List<TenantIdentifier> futureRows) throws Exception {
+        Long latest = null;
+        boolean skewedRow = false;
+        boolean believableRow = false;
+        boolean farFutureOrphan = false;
+        for (TenantIdentifier tenant : group) {
+            KeyValueInfo info = storage.getKeyValue(tenant, WATERMARK_KEY);
+            if (info == null) {
+                continue;
+            }
+            long value;
+            try {
+                value = Long.parseLong(info.value);
+            } catch (NumberFormatException e) {
+                Logging.warn(main, tenant, "Ignoring an unparsable last-active rollup watermark: " + info.value);
+                continue;
+            }
+            boolean rewrittenByEveryPass = tenant.equals(representative) || tenant.equals(backup);
+            if (rewrittenByEveryPass && value > runStart + WINDOW_MARGIN_MS) {
+                Logging.warn(main, tenant, "Last-active rollup watermark in the future: " + value + " (now: "
+                        + runStart + "); folding from " + (FUTURE_WATERMARK_LOOKBACK_MS / 60000)
+                        + " minutes ago instead");
+                skewedRow = true;
+                continue;
+            } else if (!rewrittenByEveryPass && value > runStart) {
+                futureRows.add(tenant);
+                if (value > runStart + WINDOW_MARGIN_MS) {
+                    Logging.warn(main, tenant, "Ignoring and overwriting a last-active rollup watermark in the "
+                            + "future: " + value + " (now: " + runStart + ")");
+                    farFutureOrphan = true;
+                    continue;
+                }
+                value -= WINDOW_MARGIN_MS;
+            }
+            if (rewrittenByEveryPass) {
+                believableRow = true;
+            }
+            if (latest == null || value > latest) {
+                latest = value;
+            }
+        }
+        if (skewedRow) {
+            long guess = runStart - FUTURE_WATERMARK_LOOKBACK_MS;
+            if (believableRow) {
+                return Math.min(guess, latest);
+            }
+            return latest == null ? guess : Math.max(guess, latest);
+        }
+        if (farFutureOrphan && latest == null) {
+            return runStart - FUTURE_WATERMARK_LOOKBACK_MS;
+        }
+        return latest;
+    }
+
+    /*
+     * The tenant that holds a second copy of the watermark, so that removing the representative from the
+     * storage (deleting its app or tenant, or moving it to another storage) doesn't take the storage's progress
+     * with it: key_value rows are deleted with their tenant, and a moved tenant is no longer read. The first
+     * tenant of another app in the group, since deleting an app removes all its tenants, otherwise the first
+     * other tenant; null when the representative is alone in its group. Fixed at one extra row, so a slice
+     * writes two rows however many tenants the storage has.
+     */
+    static TenantIdentifier getWatermarkBackupTenant(List<TenantIdentifier> group, TenantIdentifier representative) {
+        TenantIdentifier sameApp = null;
+        for (TenantIdentifier tenant : group) {
+            if (tenant.equals(representative)) {
+                continue;
+            }
+            if (!tenant.toAppIdentifier().equals(representative.toAppIdentifier())) {
+                return tenant;
+            }
+            if (sameApp == null) {
+                sameApp = tenant;
+            }
+        }
+        return sameApp;
     }
 
     @Override
