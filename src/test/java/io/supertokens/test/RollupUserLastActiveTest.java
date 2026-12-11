@@ -501,6 +501,10 @@ public class RollupUserLastActiveTest {
         Long written = getWatermark(f.storage, f.representative);
         assertNotNull(written);
         assertTrue(written >= now && written < now + DAY_MS);
+        // The future value is overwritten, so it can't win once real time comes within the margin of it.
+        Long orphan = getWatermark(f.storage, other);
+        assertNotNull(orphan);
+        assertTrue(orphan < now + DAY_MS);
 
         stopFixture(f);
     }
@@ -604,6 +608,83 @@ public class RollupUserLastActiveTest {
         stopFixture(f);
     }
 
+    /**
+     * An instance whose clock runs more than the margin ahead completes a normal pass, so the representative's
+     * and the backup's rows (the only rows a pass writes) both hold a value in the future. The next pass of a
+     * correctly-clocked instance must not treat that as "no watermark" and re-fold the whole retention window:
+     * it works from a bounded lookback before its run start instead.
+     */
+    @Test
+    public void aSkewedInstancesPassDoesNotMakeTheNextPassRefoldTheRetentionWindow() throws Exception {
+        TestFixture f = startFixture("t1", "t2");
+
+        long now = System.currentTimeMillis();
+        String first = "rollup-skewed-first";
+        insertUserLastActiveEvent(f.storage, first, now - 60 * 1000L);
+        RollupDirtySignal.getInstance(f.main).markDirty(f.userPoolId);
+        f.cron.runOncePerStorageForTesting(f.representative, f.storage);
+        assertEquals(Long.valueOf(now - 60 * 1000L), getLastActive(f.storage, first));
+
+        // The skewed instance's pass (clock an hour ahead) writes its run start into the same rows.
+        long skewed = System.currentTimeMillis() + 60 * 60 * 1000L;
+        int rowsWritten = 0;
+        for (TenantIdentifier t : groupOf(f)) {
+            if (getWatermark(f.storage, t) != null) {
+                setWatermark(f.storage, t, skewed);
+                rowsWritten++;
+            }
+        }
+        assertEquals(2, rowsWritten);
+
+        // probe: long folded already, only a pass that falls back to now - retention folds it again.
+        // recent: within the bounded lookback, folded by the next pass.
+        String probe = "rollup-skewed-probe";
+        String recent = "rollup-skewed-recent";
+        insertUserLastActiveEvent(f.storage, probe, now - 20 * DAY_MS);
+        insertUserLastActiveEvent(f.storage, recent, now - 30 * 60 * 1000L);
+
+        RollupDirtySignal.getInstance(f.main).markDirty(f.userPoolId);
+        f.cron.runOncePerStorageForTesting(f.representative, f.storage);
+
+        assertNull(getLastActive(f.storage, probe));
+        assertEquals(Long.valueOf(now - 30 * 60 * 1000L), getLastActive(f.storage, recent));
+        Long written = getWatermark(f.storage, f.representative);
+        assertNotNull(written);
+        assertTrue(written >= now && written < skewed);
+
+        stopFixture(f);
+    }
+
+    /**
+     * A watermark a little in the future (within the margin) under a tenant that passes don't rewrite: once real
+     * time catches up with it, it would beat the storage's real progress and the window would start after
+     * activity no pass has folded yet. It is not used, and the pass overwrites it so it can't win later either.
+     */
+    @Test
+    public void anOrphanedFutureWatermarkIsNotUsedAndIsOverwritten() throws Exception {
+        TestFixture f = startFixture("t1", "t2");
+        TenantIdentifier other = anotherTenantInTheStorage(f);
+
+        long now = System.currentTimeMillis();
+        // The previous pass ran 10 minutes ago; the orphan is 14 minutes ahead, inside the margin.
+        setWatermark(f.storage, f.representative, now - 10 * 60 * 1000L);
+        setWatermark(f.storage, other, now + 14 * 60 * 1000L);
+
+        String afterPreviousPass = "rollup-orphan-after-previous-pass";
+        insertUserLastActiveEvent(f.storage, afterPreviousPass, now - 5 * 60 * 1000L);
+
+        RollupDirtySignal.getInstance(f.main).markDirty(f.userPoolId);
+        f.cron.runOncePerStorageForTesting(f.representative, f.storage);
+        long afterPass = System.currentTimeMillis();
+
+        assertEquals(Long.valueOf(now - 5 * 60 * 1000L), getLastActive(f.storage, afterPreviousPass));
+        Long orphan = getWatermark(f.storage, other);
+        assertNotNull(orphan);
+        assertTrue(orphan >= now && orphan <= afterPass);
+
+        stopFixture(f);
+    }
+
     // ---- fixture ----
 
     private static class TestFixture {
@@ -648,14 +729,18 @@ public class RollupUserLastActiveTest {
         return f;
     }
 
-    private TenantIdentifier anotherTenantInTheStorage(TestFixture f) {
-        List<TenantIdentifier> group = null;
+    private List<TenantIdentifier> groupOf(TestFixture f) {
         for (List<TenantIdentifier> g : f.cron.getTenantsInfo()) {
             if (g.contains(f.representative)) {
-                group = g;
+                return g;
             }
         }
-        assertNotNull(group);
+        fail("the representative is in no tenant group");
+        return null;
+    }
+
+    private TenantIdentifier anotherTenantInTheStorage(TestFixture f) {
+        List<TenantIdentifier> group = groupOf(f);
         assertEquals(3, group.size());
         // The last tenant of the group: the one after the representative holds the backup copy of the watermark.
         TenantIdentifier other = group.get(group.size() - 1);
