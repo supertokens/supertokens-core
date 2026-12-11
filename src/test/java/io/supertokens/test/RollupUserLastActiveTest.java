@@ -723,11 +723,12 @@ public class RollupUserLastActiveTest {
 
     /**
      * The representative is in the future after a skewed pass, and the backup was just chosen and holds a row
-     * from long ago (e.g. a pre-12.5.2 representative's). That row must not pull the start back up to the
-     * retention window: beyond the bounded re-fold limit the lookback applies.
+     * from long ago (e.g. a pre-12.5.2 representative's). That row is stored progress and the lookback only a
+     * guess, so the pass starts from the row, whatever its age: a longer re-fold, once, rather than risking
+     * activity the skewed pass didn't fold.
      */
     @Test
-    public void aStaleNewBackupDoesNotMakeASkewedPassRefoldTheRetentionWindow() throws Exception {
+    public void aStaleNewBackupIsRefoldedFromRatherThanSkippedAfterASkewedPass() throws Exception {
         TestFixture f = startFixture("t1", "t2");
         TenantIdentifier backup = groupOf(f).get(1);
 
@@ -735,22 +736,20 @@ public class RollupUserLastActiveTest {
         setWatermark(f.storage, f.representative, now + 2 * DAY_MS);
         setWatermark(f.storage, backup, now - 20 * DAY_MS);
 
-        // probe: long folded already, only a pass starting from the stale backup folds it again.
-        // recent: within the lookback, folded by the pass.
-        String probe = "rollup-stale-backup-probe";
+        // older: after the backup's progress, long before the lookback; only a pass from the backup folds it.
+        String older = "rollup-stale-backup-older";
         String recent = "rollup-stale-backup-recent";
-        insertUserLastActiveEvent(f.storage, probe, now - 19 * DAY_MS);
+        insertUserLastActiveEvent(f.storage, older, now - 19 * DAY_MS);
         insertUserLastActiveEvent(f.storage, recent, now - 30 * 60 * 1000L);
 
         RollupDirtySignal.getInstance(f.main).markDirty(f.userPoolId);
-        f.cron.runOncePerStorageForTesting(f.representative, f.storage);
-        long afterPass = System.currentTimeMillis();
+        for (int i = 0; i < 3 && !Long.valueOf(now - 30 * 60 * 1000L).equals(getLastActive(f.storage, recent)); i++) {
+            f.cron.runOncePerStorageForTesting(f.representative, f.storage);
+            RollupDirtySignal.getInstance(f.main).markDirty(f.userPoolId);
+        }
 
-        assertNull(getLastActive(f.storage, probe));
+        assertEquals(Long.valueOf(now - 19 * DAY_MS), getLastActive(f.storage, older));
         assertEquals(Long.valueOf(now - 30 * 60 * 1000L), getLastActive(f.storage, recent));
-        Long written = getWatermark(f.storage, backup);
-        assertNotNull(written);
-        assertTrue(written >= now && written <= afterPass);
 
         stopFixture(f);
     }
@@ -819,6 +818,37 @@ public class RollupUserLastActiveTest {
         Long orphan = getWatermark(f.storage, other);
         assertNotNull(orphan);
         assertTrue(orphan >= now && orphan <= afterPass);
+
+        stopFixture(f);
+    }
+
+    /**
+     * The representative and backup agree on progress from 7 hours ago (a backlog being worked through), and
+     * another tenant holds a value far in the future (e.g. a 12.5.1 instance whose clock runs ahead, during a
+     * rolling upgrade). That value doesn't show the activity after the stored progress was folded, so the pass
+     * must keep working from the stored progress, not jump to the lookback.
+     */
+    @Test
+    public void aFarFutureWatermarkUnderAnotherTenantDoesNotSkipTheStoredProgress() throws Exception {
+        TestFixture f = startFixture("t1", "t2");
+        TenantIdentifier backup = groupOf(f).get(1);
+        TenantIdentifier other = anotherTenantInTheStorage(f);
+
+        long now = System.currentTimeMillis();
+        setWatermark(f.storage, f.representative, now - 7 * 60 * 60 * 1000L);
+        setWatermark(f.storage, backup, now - 7 * 60 * 60 * 1000L);
+        setWatermark(f.storage, other, now + 2 * DAY_MS);
+
+        String backlog = "rollup-far-orphan-backlog";
+        insertUserLastActiveEvent(f.storage, backlog, now - 210 * 60 * 1000L);
+
+        RollupDirtySignal.getInstance(f.main).markDirty(f.userPoolId);
+        f.cron.runOncePerStorageForTesting(f.representative, f.storage);
+
+        assertEquals(Long.valueOf(now - 210 * 60 * 1000L), getLastActive(f.storage, backlog));
+        Long orphan = getWatermark(f.storage, other);
+        assertNotNull(orphan);
+        assertTrue(orphan < now + DAY_MS);
 
         stopFixture(f);
     }

@@ -85,12 +85,13 @@ import java.util.concurrent.ConcurrentHashMap;
  *   is a valid "folded up to here" point and the latest is the true progress. A watermark in the future
  *   (written by an instance whose clock ran ahead) is not taken at face value: under another tenant it is
  *   overwritten by the pass, since passes don't otherwise rewrite it and it would win once real time caught up
- *   with it, and counts only as progress up to the margin before it (or, further ahead, as a pass within the
- *   lookback below); on the representative or the backup it stands for the latest pass, and if it is
- *   more than the margin ahead the pass works from {@link #FUTURE_WATERMARK_LOOKBACK_MS} before its run start
- *   instead of re-folding the retention window, or from the other row's stored value if that is earlier but
- *   within {@link #SKEWED_REFOLD_LIMIT_MS}. So skew beyond the margin can only make a pass miss activity
- *   committed after the skewed pass's fold when no pass ran for longer than that lookback after it.
+ *   with it, and counts only as progress up to the margin before it (further ahead it is used only when no
+ *   watermark is stored at all, as a pass within the lookback below); on the representative or the backup it
+ *   stands for the latest pass, and if it is more than the margin ahead the pass works from
+ *   {@link #FUTURE_WATERMARK_LOOKBACK_MS} before its run start instead of re-folding the retention window, or
+ *   from the other row's stored value if that is earlier, whatever its age: a costlier re-fold is preferred
+ *   to skipping activity. So skew beyond the margin can only make a pass miss activity committed after the
+ *   skewed pass's fold when no pass ran for longer than that lookback after it.
  *   Reading only the representative's would restart a storage whose representative changed from that
  *   tenant's stale watermark, or from {@code now - retention} if it has none: a re-fold of up to the whole
  *   retention window, during which recent activity is not folded, and which on a large storage may not
@@ -124,12 +125,6 @@ public class RollupUserLastActive extends CronTask {
     // whole retention window after every such pass. Covers the hourly backstop, so nothing is missed as long
     // as the skewed pass ran within the last hour, and keeps the window to about two slices.
     static final long FUTURE_WATERMARK_LOOKBACK_MS = 60 * 60 * 1000L;
-
-    // How far back the other of the representative and backup rows may pull the start below that lookback.
-    // The two rows differ only after one of them changed, and a newly chosen row can hold an arbitrarily old
-    // value (e.g. a pre-12.5.2 representative's), which would make the pass re-fold up to the retention
-    // window. An older value is not used, and the lookback applies.
-    static final long SKEWED_REFOLD_LIMIT_MS = 6 * 60 * 60 * 1000L;
 
     // Every Nth tick folds unconditionally (ignoring the dirty flag) so a lost dirty signal — e.g. the only
     // instance that saw the activity dies before folding — cannot stall the projection indefinitely. With a
@@ -336,9 +331,9 @@ public class RollupUserLastActive extends CronTask {
      *   fold. That substitute is a guess, unlike a stored value, so it never wins over stored progress: when
      *   the other of the two rows holds a believable value (they differ only after the representative or
      *   backup changed), the pass starts from the earlier of the guess and the latest believable value.
-     *   Starting early only re-folds (the fold is idempotent); starting late would skip unfolded activity. A
-     *   newly chosen row may hold a value of any age, so one older than SKEWED_REFOLD_LIMIT_MS is not used and
-     *   the guess applies: that keeps the re-fold bounded.
+     *   Starting early only re-folds (the fold is idempotent); starting late would skip unfolded activity, so
+     *   this holds whatever the stored value's age: a newly chosen row's old value costs a longer re-fold once,
+     *   which is preferred to losing activity.
      *   When both rows are in the future the guess is used, so a stale row of another tenant doesn't make
      *   every pass after a skewed one re-fold from that row.
      * - Under any other tenant, no pass rewrites it, so it would beat the real progress once real time came
@@ -346,9 +341,10 @@ public class RollupUserLastActive extends CronTask {
      *   pass to overwrite. Up to the margin ahead (clock drift between instances, or a 12.5.1 instance's pass
      *   during a rolling upgrade, which writes only under its own representative), it counts as progress up
      *   to the margin before it: the pass that wrote it ran at most the margin earlier and folded up to then.
-     *   Further ahead it says nothing about when its pass ran, so it is not used, but when there is no other
-     *   value, or only one older than SKEWED_REFOLD_LIMIT_MS, the pass works from the lookback guess rather
-     *   than re-folding the retention window.
+     *   Further ahead it says nothing about when its pass ran, so it is not used. Only when no watermark is
+     *   stored at all does the pass work from the lookback guess rather than re-fold the retention window:
+     *   stored progress of any age is kept, since a far-future value doesn't show that the activity after it
+     *   was folded.
      */
     private Long getLatestWatermark(ActiveUsersSQLStorage storage, List<TenantIdentifier> group,
                                     TenantIdentifier representative, TenantIdentifier backup, long runStart,
@@ -395,12 +391,12 @@ public class RollupUserLastActive extends CronTask {
         }
         if (skewedRow) {
             long guess = runStart - FUTURE_WATERMARK_LOOKBACK_MS;
-            if (believableRow && latest >= runStart - SKEWED_REFOLD_LIMIT_MS) {
+            if (believableRow) {
                 return Math.min(guess, latest);
             }
             return latest == null ? guess : Math.max(guess, latest);
         }
-        if (farFutureOrphan && (latest == null || latest < runStart - SKEWED_REFOLD_LIMIT_MS)) {
+        if (farFutureOrphan && latest == null) {
             return runStart - FUTURE_WATERMARK_LOOKBACK_MS;
         }
         return latest;
