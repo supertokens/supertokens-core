@@ -14,6 +14,8 @@ import io.supertokens.pluginInterface.STORAGE_TYPE;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.test.TestingProcessManager;
 import io.supertokens.test.Utils;
+import io.supertokens.webserver.api.oauth.OAuthTokenAPI;
+import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.Rule;
@@ -54,6 +56,14 @@ public class TestOAuthRefreshRaceCondition {
     public void beforeEach() {
         Utils.reset();
         OAuthAPIHelper.resetOAuthProvider();
+        // These tests check the ordering of parallel refreshes, not provider speed: wait as long as it takes
+        // instead of failing a queued refresh after the default 5 s.
+        OAuthTokenAPI.refreshLockWaitMillis = 60000;
+    }
+
+    @After
+    public void restoreRefreshLockWait() {
+        OAuthTokenAPI.refreshLockWaitMillis = 5000;
     }
 
     // -------------------------------------------------------------------------
