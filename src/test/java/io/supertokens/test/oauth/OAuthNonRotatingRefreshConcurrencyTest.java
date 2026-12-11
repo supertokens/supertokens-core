@@ -42,6 +42,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.Map;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -58,8 +59,8 @@ import static org.junit.Assert.*;
  * Concurrency of non-rotating OAuth refreshes of one token ({@code POST /recipe/oauth/token}):
  * <ul>
  *   <li>Identical requests in flight at the same time share one provider exchange and get the same response.</li>
- *   <li>Requests that differ in anything (another client secret, another scope) are not shared; they queue on the
- *       token's lock.</li>
+ *   <li>Requests that differ in anything (another client secret, another value of a form field, an extra form
+ *       field) are not shared; they queue on the token's lock and make their own provider exchange.</li>
  *   <li>Waiting, for the lock or for a shared result, is bounded by {@link OAuthTokenAPI#refreshLockWaitMillis}, after
  *       which the request answers {@code temporarily_unavailable} (503).</li>
  * </ul>
@@ -123,6 +124,8 @@ public class OAuthNonRotatingRefreshConcurrencyTest {
         final CountDownLatch releaseFirstExchange = new CountDownLatch(1);
         final AtomicInteger exchanges = new AtomicInteger();
         final List<String> exchangedClientSecrets = new CopyOnWriteArrayList<>();
+        /** The form fields each exchange reached the provider with, in exchange order. */
+        final List<Map<String, String>> exchangedForms = new CopyOnWriteArrayList<>();
         volatile boolean failFirstExchange = false;
 
         OAuth.DoOAuthProxyFormPOSTTestHook hook() {
@@ -132,6 +135,7 @@ public class OAuthNonRotatingRefreshConcurrencyTest {
                 if (path.equals("/oauth2/token")) {
                     int exchange = exchanges.incrementAndGet();
                     exchangedClientSecrets.add(formFields.get("client_secret"));
+                    exchangedForms.add(new HashMap<>(formFields));
                     if (exchange == 1) {
                         firstExchangeEntered.countDown();
                         awaitRelease();
@@ -207,6 +211,13 @@ public class OAuthNonRotatingRefreshConcurrencyTest {
 
     private static JsonObject refreshRequestBody() {
         return refreshRequestBody(CLIENT_SECRET, null);
+    }
+
+    /** The default refresh with one more (or one replaced) form field in its {@code inputBody}. */
+    private static JsonObject refreshRequestBodyWithFormField(String name, String value) {
+        JsonObject body = refreshRequestBody();
+        body.getAsJsonObject("inputBody").addProperty(name, value);
+        return body;
     }
 
     private static TestingProcessManager.TestingProcess startWithNonRotatingSession() throws Exception {
@@ -332,6 +343,47 @@ public class OAuthNonRotatingRefreshConcurrencyTest {
         assertEquals("the second request must reach the provider with its own secret", "another-secret",
                 provider.exchangedClientSecrets.get(1));
         assertNotEquals(held.get("access_token").getAsString(), response.get("access_token").getAsString());
+        stop(process);
+    }
+
+    /**
+     * A refresh whose form fields differ from the in-flight one is a separate request, whether a field has another
+     * value or there is an extra field: it is not given the in-flight response but queues on the token's lock and makes
+     * its own provider exchange, with its own form fields, and gets its own tokens.
+     */
+    @Test
+    public void refreshWithAnotherFormFieldValueIsNotShared() throws Exception {
+        assertRefreshWithFormFieldIsNotShared("scope", "openid");
+    }
+
+    @Test
+    public void refreshWithAnExtraFormFieldIsNotShared() throws Exception {
+        assertRefreshWithFormFieldIsNotShared("audience", "https://api.example.com");
+    }
+
+    private void assertRefreshWithFormFieldIsNotShared(String field, String value) throws Exception {
+        TestingProcessManager.TestingProcess process = startWithNonRotatingSession();
+        Main main = process.getProcess();
+        installProvider(false, 10000);
+
+        CompletableFuture<JsonObject> holder = startHolder(main);
+        CompletableFuture<JsonObject> other = refreshAsync(main, refreshRequestBodyWithFormField(field, value));
+        awaitWaitingRefreshes(1); // queued on the token's lock, not attached to the in-flight refresh
+        assertFalse(other.isDone());
+        provider.releaseFirstExchange.countDown();
+
+        JsonObject held = holder.get(20, TimeUnit.SECONDS);
+        JsonObject response = other.get(20, TimeUnit.SECONDS);
+        assertEquals("OK", held.get("status").getAsString());
+        assertEquals("OK", response.get("status").getAsString());
+        assertEquals("a refresh with different form fields must make its own provider exchange", 2,
+                provider.exchanges.get());
+        assertNull("the in-flight refresh must not carry the other request's " + field,
+                provider.exchangedForms.get(0).get(field));
+        assertEquals("the second exchange must reach the provider with its own " + field, value,
+                provider.exchangedForms.get(1).get(field));
+        assertNotEquals("a refresh with different form fields must not get the in-flight refresh's tokens",
+                held.get("access_token").getAsString(), response.get("access_token").getAsString());
         stop(process);
     }
 
