@@ -56,8 +56,8 @@ public class MigrationBackfillQueries {
      * Verifies backfill completeness: counts users that have a login method in the old per-recipe tables but no
      * recipe_user_account_infos row, i.e. the users the MIGRATED transition would make unreachable. Users with no login
      * method (the anchor of a linked group whose own login method was deleted, or a dangling app_id_to_user_id row)
-     * are not counted: the backfill has nothing to copy for them, so they would block MIGRATED for ever. Same query as
-     * the postgresql plugin's.
+     * are not counted: the backfill has nothing to copy for them, so they would block MIGRATED for ever. Mirrors the
+     * postgresql plugin's query from 10.3.2 on.
      */
     public static int verifyBackfillCompleteness(Start start, AppIdentifier appIdentifier)
             throws SQLException, StorageQueryException {

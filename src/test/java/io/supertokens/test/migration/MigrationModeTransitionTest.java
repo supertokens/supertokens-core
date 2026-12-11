@@ -225,14 +225,14 @@ public class MigrationModeTransitionTest {
                     "inconsistent");
 
             // Remediate (here: drop the user entirely) and the same transition is allowed.
-            executeUpdate(storage, "DELETE FROM " + EMAILPASSWORD_USERS_TABLE
-                    + " WHERE user_id = '" + uid + "'");
-            executeUpdate(storage, "DELETE FROM " + APP_ID_TO_USER_ID_TABLE
-                    + " WHERE user_id = '" + uid + "'");
+            deleteStagedUsers(storage, uid);
             assertEquals(0, backfillStorage.verifyBackfillCompleteness(publicApp()));
             MigrationModeTransition.validate(main, publicApp(),
                     MigrationMode.DUAL_WRITE_READ_NEW, MigrationMode.MIGRATED);
         } finally {
+            // The in-memory database is shared within this class: never leave staged users behind.
+            deleteStagedUsers(StorageLayer.getStorage(process.getProcess()),
+                    "10000000-0000-4000-8000-000000000002");
             process.kill();
             assertNotNull(process.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
         }
@@ -262,6 +262,8 @@ public class MigrationModeTransitionTest {
             MigrationModeTransition.validate(main, publicApp(),
                     MigrationMode.DUAL_WRITE_READ_NEW, MigrationMode.MIGRATED);
         } finally {
+            deleteStagedUsers(StorageLayer.getStorage(process.getProcess()),
+                    "10000000-0000-4000-8000-000000000003", "10000000-0000-4000-8000-000000000004");
             process.kill();
             assertNotNull(process.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
         }
@@ -284,6 +286,27 @@ public class MigrationModeTransitionTest {
                 + "  time_joined, primary_or_recipe_user_time_joined)"
                 + " VALUES ('public', '" + userId + "', 'emailpassword', '" + userId + "', "
                 + isLinkedOrPrimary + ", " + timeJoined + ", " + timeJoined + ")");
+    }
+
+    /**
+     * Removes staged users (login method first, then the app_id_to_user_id row). Matching no rows is fine, so it
+     * can run in {@code finally} whether or not the test got as far as staging or remediating them.
+     */
+    private static void deleteStagedUsers(Storage storage, String... userIds) throws Exception {
+        for (String userId : userIds) {
+            for (String table : new String[]{EMAILPASSWORD_USERS_TABLE, APP_ID_TO_USER_ID_TABLE}) {
+                ((SQLStorage) storage).startTransaction(con -> {
+                    Connection sqlCon = (Connection) con.getConnection();
+                    try (Statement stmt = sqlCon.createStatement()) {
+                        stmt.executeUpdate("DELETE FROM " + table + " WHERE user_id = '" + userId + "'");
+                        sqlCon.commit();
+                        return null;
+                    } catch (SQLException e) {
+                        throw new StorageQueryException(e);
+                    }
+                });
+            }
+        }
     }
 
     private static void executeUpdate(Storage storage, String sql) throws Exception {
