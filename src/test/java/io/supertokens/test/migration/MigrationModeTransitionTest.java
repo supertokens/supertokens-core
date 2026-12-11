@@ -212,6 +212,7 @@ public class MigrationModeTransitionTest {
 
             // Real time_joined, a login method in the old tables, no reservation rows: the damaged shape.
             String uid = "10000000-0000-4000-8000-000000000002";
+            deleteStagedUsers(storage, uid); // leftovers of an interrupted earlier run
             insertAppIdToUserIdRow(storage, uid, 1234, false);
             executeUpdate(storage, "INSERT INTO " + EMAILPASSWORD_USERS_TABLE
                     + " (app_id, user_id, email, password_hash, time_joined)"
@@ -253,6 +254,7 @@ public class MigrationModeTransitionTest {
 
             String anchorId = "10000000-0000-4000-8000-000000000003";
             String danglingId = "10000000-0000-4000-8000-000000000004";
+            deleteStagedUsers(storage, anchorId, danglingId); // leftovers of an interrupted earlier run
             insertAppIdToUserIdRow(storage, anchorId, 1, true);
             insertAppIdToUserIdRow(storage, danglingId, 1, false);
 
