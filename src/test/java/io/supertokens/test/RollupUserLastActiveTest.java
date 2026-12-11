@@ -685,6 +685,42 @@ public class RollupUserLastActiveTest {
         stopFixture(f);
     }
 
+    /**
+     * The representative and the backup disagree, which happens only after one of them changed: the
+     * representative holds believable progress from three hours ago, the backup (a former representative) a
+     * value two days in the future from an instance whose clock ran ahead. The bounded lookback is only a guess,
+     * so it must not win over the stored progress: the pass starts from the earlier of the two and folds the
+     * activity in between.
+     */
+    @Test
+    public void aFutureBackupDoesNotWinOverTheRepresentativesEarlierProgress() throws Exception {
+        TestFixture f = startFixture("t1", "t2");
+        TenantIdentifier backup = groupOf(f).get(1);
+
+        long now = System.currentTimeMillis();
+        setWatermark(f.storage, f.representative, now - 3 * 60 * 60 * 1000L);
+        setWatermark(f.storage, backup, now + 2 * DAY_MS);
+
+        // pending: after the representative's progress, before the guessed start (run start - 1 hour).
+        // probe: long before the representative's progress, so only a deeper fallback would fold it.
+        String pending = "rollup-future-backup-pending";
+        String probe = "rollup-future-backup-probe";
+        insertUserLastActiveEvent(f.storage, pending, now - 2 * 60 * 60 * 1000L);
+        insertUserLastActiveEvent(f.storage, probe, now - 20 * DAY_MS);
+
+        RollupDirtySignal.getInstance(f.main).markDirty(f.userPoolId);
+        f.cron.runOncePerStorageForTesting(f.representative, f.storage);
+        long afterPass = System.currentTimeMillis();
+
+        assertEquals(Long.valueOf(now - 2 * 60 * 60 * 1000L), getLastActive(f.storage, pending));
+        assertNull(getLastActive(f.storage, probe));
+        Long written = getWatermark(f.storage, backup);
+        assertNotNull(written);
+        assertTrue(written >= now && written <= afterPass);
+
+        stopFixture(f);
+    }
+
     // ---- fixture ----
 
     private static class TestFixture {

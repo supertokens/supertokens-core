@@ -87,8 +87,9 @@ import java.util.concurrent.ConcurrentHashMap;
  *   ignored and overwritten by the pass, since passes don't otherwise rewrite it and it would win once real
  *   time caught up with it; on the representative or the backup it stands for the latest pass, and if it is
  *   more than the margin ahead the pass works from {@link #FUTURE_WATERMARK_LOOKBACK_MS} before its run start
- *   instead of re-folding the retention window. So skew beyond the margin can only make a pass miss
- *   activity committed after the skewed pass's fold when no pass ran for longer than that lookback after it.
+ *   instead of re-folding the retention window, or from the other row's stored value if that is earlier. So
+ *   skew beyond the margin can only make a pass miss activity committed after the skewed pass's fold when no
+ *   pass ran for longer than that lookback after it.
  *   Reading only the representative's would restart a storage whose representative changed from that
  *   tenant's stale watermark, or from {@code now - retention} if it has none: a re-fold of up to the whole
  *   retention window, during which recent activity is not folded, and which on a large storage may not
@@ -322,7 +323,12 @@ public class RollupUserLastActive extends CronTask {
      *   margin ahead it is used as it is, like any skew the margin absorbs. Further ahead it is replaced by
      *   runStart - FUTURE_WATERMARK_LOOKBACK_MS: ignoring it would fall back to now - retention after every
      *   pass of the skewed instance, and clamping it to the run start would skip whatever that pass didn't
-     *   fold.
+     *   fold. That substitute is a guess, unlike a stored value, so it never wins over stored progress: when
+     *   the other of the two rows holds a believable value (they differ only after the representative or
+     *   backup changed), the pass starts from the earlier of the guess and the latest believable value.
+     *   Starting early only re-folds (the fold is idempotent); starting late would skip unfolded activity.
+     *   When both rows are in the future the guess is used, so a stale row of another tenant doesn't make
+     *   every pass after a skewed one re-fold from that row.
      * - Under any other tenant, no pass rewrites it, so it would beat the real progress once real time came
      *   within the margin of it and skip the activity in between. It is ignored, and the tenant is added to
      *   futureRows for the pass to overwrite.
@@ -331,6 +337,8 @@ public class RollupUserLastActive extends CronTask {
                                     TenantIdentifier representative, TenantIdentifier backup, long runStart,
                                     List<TenantIdentifier> futureRows) throws Exception {
         Long latest = null;
+        boolean skewedRow = false;
+        boolean believableRow = false;
         for (TenantIdentifier tenant : group) {
             KeyValueInfo info = storage.getKeyValue(tenant, WATERMARK_KEY);
             if (info == null) {
@@ -348,16 +356,27 @@ public class RollupUserLastActive extends CronTask {
                 Logging.warn(main, tenant, "Last-active rollup watermark in the future: " + value + " (now: "
                         + runStart + "); folding from " + (FUTURE_WATERMARK_LOOKBACK_MS / 60000)
                         + " minutes ago instead");
-                value = runStart - FUTURE_WATERMARK_LOOKBACK_MS;
+                skewedRow = true;
+                continue;
             } else if (!rewrittenByEveryPass && value > runStart) {
                 Logging.warn(main, tenant, "Ignoring and overwriting a last-active rollup watermark in the "
                         + "future: " + value + " (now: " + runStart + ")");
                 futureRows.add(tenant);
                 continue;
             }
+            if (rewrittenByEveryPass) {
+                believableRow = true;
+            }
             if (latest == null || value > latest) {
                 latest = value;
             }
+        }
+        if (skewedRow) {
+            long guess = runStart - FUTURE_WATERMARK_LOOKBACK_MS;
+            if (believableRow) {
+                return Math.min(guess, latest);
+            }
+            return latest == null ? guess : Math.max(guess, latest);
         }
         return latest;
     }
