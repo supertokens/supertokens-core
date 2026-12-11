@@ -10,6 +10,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Non-rotating OAuth refreshes (`POST /recipe/oauth/token`) of one token: identical requests in flight at the same
   time share one exchange and get the same tokens; a request waits at most 5 seconds on its core for the token's
   lock or a shared result, then answers `temporarily_unavailable` (`statusCode` 503) instead of queuing without limit.
+- The `migration_mode` → `MIGRATED` transition no longer refuses apps with users that have no login method left (such
+  as the anchor of a linked group whose own login method was deleted).
 
 ## [12.5.1]
 
