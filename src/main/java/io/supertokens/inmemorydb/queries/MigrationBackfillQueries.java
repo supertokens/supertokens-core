@@ -53,7 +53,11 @@ public class MigrationBackfillQueries {
     }
 
     /**
-     * Verifies backfill completeness by counting users missing from reservation tables.
+     * Verifies backfill completeness: counts users that have a login method in the old per-recipe tables but no
+     * recipe_user_account_infos row, i.e. the users the MIGRATED transition would make unreachable. Users with no login
+     * method (the anchor of a linked group whose own login method was deleted, or a dangling app_id_to_user_id row)
+     * are not counted: the backfill has nothing to copy for them, so they would block MIGRATED for ever. Mirrors the
+     * postgresql plugin's query from 10.3.2 on.
      */
     public static int verifyBackfillCompleteness(Start start, AppIdentifier appIdentifier)
             throws SQLException, StorageQueryException {
@@ -61,6 +65,11 @@ public class MigrationBackfillQueries {
                 + " WHERE a.app_id = ? AND NOT EXISTS ("
                 + "   SELECT 1 FROM " + Config.getConfig(start).getRecipeUserAccountInfosTable() + " rai"
                 + "   WHERE rai.app_id = a.app_id AND rai.recipe_user_id = a.user_id"
+                + " ) AND ("
+                + hasLoginMethodIn(Config.getConfig(start).getEmailPasswordUsersTable()) + " OR "
+                + hasLoginMethodIn(Config.getConfig(start).getThirdPartyUsersTable()) + " OR "
+                + hasLoginMethodIn(Config.getConfig(start).getPasswordlessUsersTable()) + " OR "
+                + hasLoginMethodIn(Config.getConfig(start).getWebAuthNUsersTable())
                 + " )";
 
         return execute(start, QUERY, pst -> {
@@ -71,5 +80,9 @@ public class MigrationBackfillQueries {
             }
             return 0;
         });
+    }
+
+    private static String hasLoginMethodIn(String recipeUsersTable) {
+        return "EXISTS (SELECT 1 FROM " + recipeUsersTable + " r WHERE r.app_id = a.app_id AND r.user_id = a.user_id)";
     }
 }
