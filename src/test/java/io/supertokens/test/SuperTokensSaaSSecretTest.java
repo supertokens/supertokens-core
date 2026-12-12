@@ -445,6 +445,7 @@ public class SuperTokensSaaSSecretTest {
             "oauth_provider_url_configured_in_oauth_provider",
             "saml_legacy_acs_url",
             "activity_log_retention_days",
+            "activity_log_rollup_batch_size",
             "activity_log_throttle_enabled",
             "max_concurrent_requests_per_cud"
     };
@@ -458,6 +459,8 @@ public class SuperTokensSaaSSecretTest {
             "http://localhost:5225/api/oauth/saml",
             // equal to the base default so the CUD-level not-conflicting check passes for apps under the base CUD
             31,
+            // equal to the base default so the CUD-level not-conflicting check passes for apps under the base CUD
+            10000,
             // equal to the base default so the CUD-level not-conflicting check passes for apps under the base CUD
             true,
             // equal to the base default (0 = no cap) so the CUD-level not-conflicting check passes, and 0 is a

@@ -73,6 +73,7 @@ public class CoreConfig {
             "oauth_provider_url_configured_in_oauth_provider",
             "saml_legacy_acs_url",
             "activity_log_retention_days",
+            "activity_log_rollup_batch_size",
             "activity_log_throttle_enabled",
             "max_concurrent_requests_per_cud"
     };
@@ -606,6 +607,16 @@ public class CoreConfig {
                     "be the same for all apps/tenants under a connection URI domain. (Default: 31)")
     private int activity_log_retention_days = 31;
 
+    @EnvName("ACTIVITY_LOG_ROLLUP_BATCH_SIZE")
+    @NotConflictingInConnectionUriDomain
+    @JsonProperty
+    @HideFromDashboard
+    @ConfigDescription(
+            "Maximum number of users the last-active rollup folds from the activity_log in one transaction. Each " +
+                    "batch must finish well within the database's statement / socket timeout. Must be the same " +
+                    "for all apps/tenants under a connection URI domain. (Default: 10000)")
+    private int activity_log_rollup_batch_size = 10000;
+
     @EnvName("ACTIVITY_LOG_THROTTLE_ENABLED")
     @NotConflictingInConnectionUriDomain
     @JsonProperty
@@ -1047,6 +1058,10 @@ public class CoreConfig {
         return activity_log_retention_days;
     }
 
+    public int getActivityLogRollupBatchSize() {
+        return activity_log_rollup_batch_size;
+    }
+
     public boolean getActivityLogThrottleEnabled() {
         return activity_log_throttle_enabled;
     }
@@ -1437,6 +1452,10 @@ public class CoreConfig {
         // already clears that horizon by two orders of magnitude.
         if (activity_log_retention_days < 1) {
             throw new InvalidConfigException("Provided activity_log_retention_days must be >= 1");
+        }
+
+        if (activity_log_rollup_batch_size < 1) {
+            throw new InvalidConfigException("Provided activity_log_rollup_batch_size must be >= 1");
         }
 
         if (webauthn_recover_account_token_lifetime <= 0) {

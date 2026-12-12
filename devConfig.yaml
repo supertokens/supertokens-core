@@ -287,6 +287,11 @@ bcrypt_log_rounds: 4
 # by a periodic cleanup. Must be the same for all apps/tenants under a connection URI domain.
 # activity_log_retention_days:
 
+# (OPTIONAL | Default: 10000) int value. Maximum number of users the last-active rollup folds from the activity_log
+# in one transaction. Each batch must finish well within the database's statement / socket timeout. Must be the
+# same for all apps/tenants under a connection URI domain.
+# activity_log_rollup_batch_size:
+
 # (OPTIONAL | Default: true) boolean value. If true, throttled activity events (token_refresh, oauth_token_exchange,
 # oauth_authorize) are collapsed to at most one activity_log write per (app, user) every 5 minutes, so a burst of
 # refreshes does not turn into a per-request insert. sign_in, session_create and sign_out are never throttled. Set to

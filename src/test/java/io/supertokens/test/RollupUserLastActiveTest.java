@@ -25,6 +25,7 @@ import io.supertokens.featureflag.EE_FEATURES;
 import io.supertokens.featureflag.FeatureFlagTestContent;
 import io.supertokens.inmemorydb.Start;
 import io.supertokens.pluginInterface.KeyValueInfo;
+import io.supertokens.pluginInterface.LastActiveRollupBatch;
 import io.supertokens.pluginInterface.exceptions.StorageQueryException;
 import io.supertokens.pluginInterface.Storage;
 import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
@@ -35,11 +36,13 @@ import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TestRule;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.List;
 
 import static org.junit.Assert.assertEquals;
@@ -344,6 +347,170 @@ public class RollupUserLastActiveTest {
         f.cron.runOncePerStorageForTesting(f.representative, f.storage);
         assertEquals(Long.valueOf(firstSliceEnd - 15 * 60 * 1000L + HOUR_MS),
                 getWatermark(f.storage, f.representative));
+
+        stopFixture(f);
+    }
+
+    /**
+     * A slice with more active users than one batch is folded in several transactions, each batch continuing
+     * after the previous batch's last user; only the transaction of the last batch advances the watermark
+     * (core#1531: one statement folding every user of a busy hour outlasted the socket timeout on every pass).
+     */
+    @Test
+    public void aSliceWithMoreUsersThanABatchIsFoldedInSeveralTransactions() throws Exception {
+        Utils.setValueInConfig("activity_log_rollup_batch_size", "2");
+        TestFixture f = startFixture();
+
+        long now = System.currentTimeMillis();
+        setWatermark(f.storage, f.representative, now - 30 * 60 * 1000L);
+        insertUserLastActiveEvent(f.storage, "rollup-batch", now - 10 * 60 * 1000L);
+        RollupDirtySignal.getInstance(f.main).markDirty(f.userPoolId);
+
+        // Two full batches, then the real fold finishes the window.
+        Start spy = Mockito.spy(f.storage);
+        Mockito.doReturn(LastActiveRollupBatch.more(APP_ID, "a"))
+                .doReturn(LastActiveRollupBatch.more(APP_ID, "b"))
+                .doCallRealMethod()
+                .when(spy).rollupLastActiveFromActivityLogBatch_Transaction(Mockito.any(), Mockito.anyLong(),
+                        Mockito.anyLong(), Mockito.any(), Mockito.anyInt());
+        f.cron.runOncePerStorageForTesting(f.representative, spy);
+
+        ArgumentCaptor<LastActiveRollupBatch> after = ArgumentCaptor.forClass(LastActiveRollupBatch.class);
+        Mockito.verify(spy, Mockito.times(3)).rollupLastActiveFromActivityLogBatch_Transaction(Mockito.any(),
+                Mockito.anyLong(), Mockito.anyLong(), after.capture(), Mockito.eq(2));
+        assertNull(after.getAllValues().get(0));
+        assertEquals("a", after.getAllValues().get(1).lastUserId);
+        assertEquals("b", after.getAllValues().get(2).lastUserId);
+        assertEquals(Long.valueOf(now - 10 * 60 * 1000L), getLastActive(f.storage, "rollup-batch"));
+        assertTrue(getWatermark(f.storage, f.representative) >= now);
+        assertFalse(RollupDirtySignal.getInstance(f.main).consumeDirty(f.userPoolId));
+
+        stopFixture(f);
+    }
+
+    /**
+     * The pass budget is also checked between the batches of a slice, so a slice with many batches can't hold
+     * the pass past its budget (and the cron's interval). The batch cursor is stored in each batch's transaction,
+     * so the next pass resumes the slice after the last committed batch instead of starting it over.
+     */
+    @Test
+    public void aPassOutOfBudgetStopsBetweenBatchesAndTheNextPassResumesTheSlice() throws Exception {
+        TestFixture f = startFixture();
+
+        long now = System.currentTimeMillis();
+        long watermark = now - 30 * 60 * 1000L;
+        setWatermark(f.storage, f.representative, watermark);
+        insertUserLastActiveEvent(f.storage, "rollup-batch-budget", now - 10 * 60 * 1000L);
+        RollupDirtySignal.getInstance(f.main).markDirty(f.userPoolId);
+
+        // A zero budget: the pass stops after its first committed batch.
+        f.cron.setSliceAndPassBudgetForTesting(HOUR_MS, 0);
+        Start spy = Mockito.spy(f.storage);
+        Mockito.doReturn(LastActiveRollupBatch.more(APP_ID, "a"))
+                .doReturn(LastActiveRollupBatch.more(APP_ID, "b"))
+                .doCallRealMethod()
+                .when(spy).rollupLastActiveFromActivityLogBatch_Transaction(Mockito.any(), Mockito.anyLong(),
+                        Mockito.anyLong(), Mockito.any(), Mockito.anyInt());
+        f.cron.runOncePerStorageForTesting(f.representative, spy);
+
+        Mockito.verify(spy, Mockito.times(1)).rollupLastActiveFromActivityLogBatch_Transaction(Mockito.any(),
+                Mockito.anyLong(), Mockito.anyLong(), Mockito.any(), Mockito.anyInt());
+        assertEquals(Long.valueOf(watermark), getWatermark(f.storage, f.representative));
+        assertTrue(RollupDirtySignal.getInstance(f.main).consumeDirty(f.userPoolId));
+
+        // The next pass continues the slice after "a", then folds the rest of the window from the slice's end.
+        RollupDirtySignal.getInstance(f.main).markDirty(f.userPoolId);
+        f.cron.setSliceAndPassBudgetForTesting(HOUR_MS, Long.MAX_VALUE);
+        Start spy2 = Mockito.spy(f.storage);
+        f.cron.runOncePerStorageForTesting(f.representative, spy2);
+
+        ArgumentCaptor<Long> from = ArgumentCaptor.forClass(Long.class);
+        ArgumentCaptor<Long> to = ArgumentCaptor.forClass(Long.class);
+        ArgumentCaptor<LastActiveRollupBatch> after = ArgumentCaptor.forClass(LastActiveRollupBatch.class);
+        Mockito.verify(spy2, Mockito.times(2)).rollupLastActiveFromActivityLogBatch_Transaction(Mockito.any(),
+                from.capture(), to.capture(), after.capture(), Mockito.anyInt());
+        assertEquals(Long.valueOf(watermark - 15 * 60 * 1000L), from.getAllValues().get(0));
+        assertEquals("a", after.getAllValues().get(0).lastUserId);
+        assertEquals(to.getAllValues().get(0), from.getAllValues().get(1));
+        assertNull(after.getAllValues().get(1));
+        assertEquals(Long.valueOf(now - 10 * 60 * 1000L), getLastActive(f.storage, "rollup-batch-budget"));
+        assertTrue(getWatermark(f.storage, f.representative) >= now);
+        assertFalse(RollupDirtySignal.getInstance(f.main).consumeDirty(f.userPoolId));
+        // The slice's last batch cleared the cursor.
+        KeyValueInfo cursor = f.storage.getKeyValue(f.representative, RollupUserLastActive.BATCH_CURSOR_KEY);
+        assertTrue(cursor == null || cursor.value.isEmpty());
+
+        stopFixture(f);
+    }
+
+    /**
+     * A stored batch cursor whose slice ends at or before the storage's progress (e.g. another instance folded
+     * past it) is ignored: the pass folds its window from the first batch.
+     */
+    @Test
+    public void aBatchCursorBehindTheWatermarkIsIgnored() throws Exception {
+        TestFixture f = startFixture();
+
+        long now = System.currentTimeMillis();
+        setWatermark(f.storage, f.representative, now - 30 * 60 * 1000L);
+        RollupDirtySignal.getInstance(f.main).markDirty(f.userPoolId);
+
+        f.cron.setSliceAndPassBudgetForTesting(HOUR_MS, 0);
+        Start spy = Mockito.spy(f.storage);
+        Mockito.doReturn(LastActiveRollupBatch.more(APP_ID, "a"))
+                .doCallRealMethod()
+                .when(spy).rollupLastActiveFromActivityLogBatch_Transaction(Mockito.any(), Mockito.anyLong(),
+                        Mockito.anyLong(), Mockito.any(), Mockito.anyInt());
+        f.cron.runOncePerStorageForTesting(f.representative, spy);
+
+        // Another instance folds past the cursor's slice.
+        setWatermark(f.storage, f.representative, System.currentTimeMillis());
+        RollupDirtySignal.getInstance(f.main).markDirty(f.userPoolId);
+        f.cron.setSliceAndPassBudgetForTesting(HOUR_MS, Long.MAX_VALUE);
+        Start spy2 = Mockito.spy(f.storage);
+        f.cron.runOncePerStorageForTesting(f.representative, spy2);
+
+        ArgumentCaptor<LastActiveRollupBatch> after = ArgumentCaptor.forClass(LastActiveRollupBatch.class);
+        Mockito.verify(spy2, Mockito.times(1)).rollupLastActiveFromActivityLogBatch_Transaction(Mockito.any(),
+                Mockito.anyLong(), Mockito.anyLong(), after.capture(), Mockito.anyInt());
+        assertNull(after.getValue());
+
+        stopFixture(f);
+    }
+
+    /**
+     * A batch that fails after earlier batches of the slice committed leaves the watermark where it was, so the
+     * next pass folds the slice again, resuming after the last committed batch.
+     */
+    @Test
+    public void aFailedBatchLeavesTheWatermarkForTheNextPass() throws Exception {
+        TestFixture f = startFixture();
+
+        long now = System.currentTimeMillis();
+        long watermark = now - 30 * 60 * 1000L;
+        setWatermark(f.storage, f.representative, watermark);
+        insertUserLastActiveEvent(f.storage, "rollup-batch-fail", now - 10 * 60 * 1000L);
+        RollupDirtySignal.getInstance(f.main).markDirty(f.userPoolId);
+
+        Start spy = Mockito.spy(f.storage);
+        Mockito.doReturn(LastActiveRollupBatch.more(APP_ID, "a"))
+                .doThrow(new StorageQueryException(new SQLException("socket timeout")))
+                .when(spy).rollupLastActiveFromActivityLogBatch_Transaction(Mockito.any(), Mockito.anyLong(),
+                        Mockito.anyLong(), Mockito.any(), Mockito.anyInt());
+        try {
+            f.cron.runOncePerStorageForTesting(f.representative, spy);
+            fail("expected the failed batch to fail the pass");
+        } catch (Exception expected) {
+        }
+
+        assertEquals(Long.valueOf(watermark), getWatermark(f.storage, f.representative));
+        assertTrue(RollupDirtySignal.getInstance(f.main).consumeDirty(f.userPoolId));
+
+        // The next pass folds the slice from the same watermark.
+        RollupDirtySignal.getInstance(f.main).markDirty(f.userPoolId);
+        f.cron.runOncePerStorageForTesting(f.representative, f.storage);
+        assertEquals(Long.valueOf(now - 10 * 60 * 1000L), getLastActive(f.storage, "rollup-batch-fail"));
+        assertTrue(getWatermark(f.storage, f.representative) >= now);
 
         stopFixture(f);
     }
