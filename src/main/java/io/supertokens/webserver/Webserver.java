@@ -27,6 +27,7 @@ import org.apache.catalina.connector.Connector;
 import org.apache.catalina.core.StandardContext;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.valves.ErrorReportValve;
+import org.apache.coyote.http2.Http2Protocol;
 import org.apache.tomcat.util.http.fileupload.FileUtils;
 import org.jetbrains.annotations.TestOnly;
 
@@ -255,6 +256,8 @@ public class Webserver extends ResourceDistributor.SingletonResource {
         connector.setProperty("maxThreads", Config.getBaseConfig(main).getMaxThreadPoolSize() + "");
         connector.setPort(Config.getBaseConfig(main).getPort(main));
         connector.setProperty("address", Config.getBaseConfig(main).getHost(main));
+
+        connector.addUpgradeProtocol(new Http2Protocol());
 
         tomcat.setConnector(connector);
 
