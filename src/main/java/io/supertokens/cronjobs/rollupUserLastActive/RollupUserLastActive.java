@@ -56,9 +56,9 @@ import java.util.concurrent.ConcurrentHashMap;
  *   back to {@code now - retention}. Retention comes from {@code activity_log_retention_days} via the
  *   representative tenant.
  *   <li>The window is folded in slices of at most {@link #SLICE_MS}, and each slice in batches of at most
- *   {@link #FOLD_BATCH_USERS} users, each batch in its own transaction; the transaction of a slice's last batch
- *   also advances the watermark to the slice's end (the last slice's watermark is the run-start time, and its
- *   fold stays open-ended like the unsliced fold). Every statement must fit well inside the storage
+ *   {@code activity_log_rollup_batch_size} users, each batch in its own transaction; the transaction of a slice's
+ *   last batch also advances the watermark to the slice's end (the last slice's watermark is the run-start time,
+ *   and its fold stays open-ended like the unsliced fold). Every statement must fit well inside the storage
  *   connection's socket timeout: a fold that outlasts it is rolled back with its watermark and retried on every
  *   pass, so the projection never catches up (core#1531, where one hour held about 466k active users). The
  *   time window alone doesn't bound that, the number of users in it does, hence the batches. A pass stops after
@@ -139,11 +139,6 @@ public class RollupUserLastActive extends CronTask {
     // slice; only a backlog is split.
     static final long SLICE_MS = 60 * 60 * 1000L;
 
-    // Upper bound of users folded per transaction. A fold costs a few random index and heap reads per active
-    // user, so its duration follows the number of users, not of events: on a 40M-user dataset capped at
-    // 3,000 IOPS a batch of 20k took 5-15 s, against the PostgreSQL plugin's 60 s socket timeout (core#1531).
-    static final int FOLD_BATCH_USERS = 20_000;
-
     // How long one pass may keep folding slices before it yields to the next tick, so a deep backlog
     // (e.g. after an upgrade, or the retention fallback) is caught up over several passes instead of holding
     // the cron thread and a pooled connection for its whole duration.
@@ -161,7 +156,6 @@ public class RollupUserLastActive extends CronTask {
 
     private long sliceMs = SLICE_MS;
     private long passBudgetMs = PASS_BUDGET_MS;
-    private int foldBatchUsers = FOLD_BATCH_USERS;
 
     // Per-storage cron state (first-run tracking + tick counting for the backstop). Only ever touched by the
     // cron's own thread(s): passes never overlap (scheduleWithFixedDelay) and a given storage is handled by
@@ -207,6 +201,11 @@ public class RollupUserLastActive extends CronTask {
         try {
             long runStart = System.currentTimeMillis();
             int retentionDays = Config.getConfig(representative, main).getActivityLogRetentionDays();
+            // Upper bound of users folded per transaction. A fold costs a few random index and heap reads per
+            // active user, so its duration follows the number of users, not of events: on a 40M-user dataset
+            // capped at 3,000 IOPS a batch of 20k took 5-15 s, against the PostgreSQL plugin's 60 s socket
+            // timeout (core#1531).
+            int foldBatchUsers = Config.getConfig(representative, main).getActivityLogRollupBatchSize();
             long retentionMs = retentionDays * 24L * 60L * 60L * 1000L;
 
             List<TenantIdentifier> group = getTenantsInSameUserPool(representative);
@@ -468,11 +467,6 @@ public class RollupUserLastActive extends CronTask {
     public void setSliceAndPassBudgetForTesting(long sliceMs, long passBudgetMs) {
         this.sliceMs = sliceMs;
         this.passBudgetMs = passBudgetMs;
-    }
-
-    @TestOnly
-    public void setFoldBatchUsersForTesting(int foldBatchUsers) {
-        this.foldBatchUsers = foldBatchUsers;
     }
 
     @TestOnly

@@ -358,6 +358,7 @@ public class RollupUserLastActiveTest {
      */
     @Test
     public void aSliceWithMoreUsersThanABatchIsFoldedInSeveralTransactions() throws Exception {
+        Utils.setValueInConfig("activity_log_rollup_batch_size", "2");
         TestFixture f = startFixture();
 
         long now = System.currentTimeMillis();
@@ -372,7 +373,6 @@ public class RollupUserLastActiveTest {
                 .doCallRealMethod()
                 .when(spy).rollupLastActiveFromActivityLogBatch_Transaction(Mockito.any(), Mockito.anyLong(),
                         Mockito.anyLong(), Mockito.any(), Mockito.anyInt());
-        f.cron.setFoldBatchUsersForTesting(2);
         f.cron.runOncePerStorageForTesting(f.representative, spy);
 
         ArgumentCaptor<LastActiveRollupBatch> after = ArgumentCaptor.forClass(LastActiveRollupBatch.class);
