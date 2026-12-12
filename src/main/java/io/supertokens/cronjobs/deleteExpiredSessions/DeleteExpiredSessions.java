@@ -57,6 +57,11 @@ public class DeleteExpiredSessions extends CronTask {
     }
 
     @Override
+    protected boolean runsOncePerIntervalAcrossInstances() {
+        return true;
+    }
+
+    @Override
     public int getIntervalTimeSeconds() {
         if (Main.isTesting) {
             Integer interval = CronTaskTest.getInstance(main).getIntervalInSeconds(RESOURCE_KEY);

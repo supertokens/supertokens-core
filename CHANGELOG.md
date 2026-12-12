@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [12.5.3]
+
+- With PostgreSQL, core instances that share a database no longer each repeat the expired-data cleanup cronjobs
+  (sessions, tokens, passwordless devices, TOTP, dashboard, SAML, WebAuthn and OAuth data, access token signing keys,
+  activity-log partitions): each job's work for a database runs once per interval between them, not once per
+  instance. An instance records its claim as a `cron_last_run:<job name>` row in the key-value table. If a run fails,
+  the next instance to check retries it; if the instance that ran a job last goes away, another one runs it within
+  about two of the job's intervals. A single instance runs its jobs as before.
+
 ## [12.5.2]
 
 - Non-rotating OAuth refreshes (`POST /recipe/oauth/token`) of one token: identical requests in flight at the same

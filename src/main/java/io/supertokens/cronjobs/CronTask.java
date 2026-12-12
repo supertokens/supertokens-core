@@ -16,14 +16,19 @@
 
 package io.supertokens.cronjobs;
 
+import com.google.gson.JsonObject;
 import io.supertokens.Main;
 import io.supertokens.ProcessState;
 import io.supertokens.ResourceDistributor;
 import io.supertokens.exceptions.QuitProgramException;
 import io.supertokens.output.Logging;
+import io.supertokens.pluginInterface.KeyValueInfo;
 import io.supertokens.pluginInterface.Storage;
+import io.supertokens.pluginInterface.auditlog.ActivityLogSQLStorage;
+import io.supertokens.pluginInterface.auditlog.AuditedResult;
 import io.supertokens.pluginInterface.multitenancy.AppIdentifier;
 import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
+import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoundException;
 import io.supertokens.storageLayer.StorageLayer;
 import org.jetbrains.annotations.TestOnly;
 
@@ -33,6 +38,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
@@ -50,6 +56,12 @@ public abstract class CronTask extends ResourceDistributor.SingletonResource imp
 
     protected final Main main;
     private final String jobName;
+
+    public static final String LAST_RUN_KEY_PREFIX = "cron_last_run:";
+
+    // An instance never skips because of its own claim, so a single instance behaves as before. New per object,
+    // so a restarted core counts as a different instance.
+    private final String instanceId = UUID.randomUUID().toString();
 
     // this is a 2d list where the 1st dimension is per use pool ID
     // and the 2nd dimension is all tenants in that same user pool ID
@@ -141,8 +153,15 @@ public abstract class CronTask extends ResourceDistributor.SingletonResource imp
                 }
 
                 for (AppIdentifier app : apps) {
+                    TenantIdentifier appTenant = app.getAsPublicTenantIdentifier();
+                    long claimedAt = claimRunForThisInterval(appTenant);
+                    if (claimedAt == SKIP) {
+                        continue;
+                    }
+                    PassOutcome outcome = PassOutcome.FAILED; // stays FAILED if an Error escapes
                     try {
                         doTaskPerApp(app);
+                        outcome = PassOutcome.COMPLETED;
                     } catch (Exception e) {
                         ProcessState.getInstance(main).addState(ProcessState.PROCESS_STATE.CRON_TASK_ERROR_LOGGING, e);
                         Logging.error(main, app.getAsPublicTenantIdentifier(),
@@ -150,6 +169,8 @@ public abstract class CronTask extends ResourceDistributor.SingletonResource imp
                         if (e instanceof QuitProgramException) {
                             main.wakeUpMainThreadToShutdown();
                         }
+                    } finally {
+                        settleClaim(outcome, appTenant, claimedAt);
                     }
                 }
             } else {
@@ -196,13 +217,34 @@ public abstract class CronTask extends ResourceDistributor.SingletonResource imp
      */
     private void runForStorage(List<TenantIdentifier> tenants, AtomicBoolean threwQuitProgramException) {
         TenantIdentifier representative = tenants.get(0);
+        // every instance picks the same representative, so they all claim under the same key
+        long claimedAt = claimRunForThisInterval(representative);
+        if (claimedAt == SKIP) {
+            return;
+        }
+        PassOutcome outcome = PassOutcome.FAILED; // stays FAILED if an Error escapes
+        try {
+            outcome = doStorageWork(tenants, threwQuitProgramException);
+        } finally {
+            settleClaim(outcome, representative, claimedAt);
+        }
+    }
+
+    private enum PassOutcome { COMPLETED, FAILED, CUT_OFF }
+
+    // FAILED only if the run failed as a whole (the per-storage task, or every tenant): one failing tenant would
+    // otherwise switch the dedup off for its whole storage.
+    private PassOutcome doStorageWork(List<TenantIdentifier> tenants, AtomicBoolean threwQuitProgramException) {
+        TenantIdentifier representative = tenants.get(0);
+        boolean perStorageFailed = false;
         try {
             doTaskPerStorage(representative, StorageLayer.getStorage(representative, main));
         } catch (Exception e) {
             if (wasInterrupted(e)) {
-                return;
+                return PassOutcome.CUT_OFF;
             }
             reportError(representative, e, threwQuitProgramException);
+            perStorageFailed = true;
         }
 
         int n = tenants.size();
@@ -210,9 +252,10 @@ public abstract class CronTask extends ResourceDistributor.SingletonResource imp
         // indexOf throws on null)
         TenantIdentifier resume = resumeAt.get(representative);
         int start = resume == null ? 0 : Math.max(0, tenants.indexOf(resume));
+        int failedTenants = 0;
         for (int k = 0; k < n; k++) {
             if (Thread.currentThread().isInterrupted()) {
-                return;
+                return PassOutcome.CUT_OFF;
             }
             int i = (start + k) % n;
             // Where the next pass starts if this tenant is cut off: at this tenant, so it gets the next pass's full
@@ -223,13 +266,139 @@ public abstract class CronTask extends ResourceDistributor.SingletonResource imp
                 doTaskPerTenant(tenants.get(i));
             } catch (Exception e) {
                 if (wasInterrupted(e)) {
-                    return;
+                    return PassOutcome.CUT_OFF;
                 }
                 reportError(tenants.get(i), e, threwQuitProgramException);
+                failedTenants++;
             }
         }
         // every tenant got its turn: the next pass starts from the top again
         resumeAt.remove(representative);
+        return perStorageFailed || (n > 0 && failedTenants == n) ? PassOutcome.FAILED : PassOutcome.COMPLETED;
+    }
+
+    // Opt in when the job's work is the same whichever instance does it, so instances sharing a database only need
+    // to do it once per interval. Leave off for jobs with per-instance state or that must run on every instance.
+    protected boolean runsOncePerIntervalAcrossInstances() {
+        return false;
+    }
+
+    private static final long SKIP = -1;
+    // run, but there is no claim to release (job not opted in, storage unsupported, or the check failed)
+    private static final long NO_CLAIM = 0;
+
+    // Returns SKIP, NO_CLAIM, or the time of the claim this instance wrote. getKeyValue_Transaction locks the key
+    // (an advisory lock on PostgreSQL), so two instances cannot both claim. The work runs after the commit, so no
+    // lock is held during it. Only ActivityLogSQLStorage takes part (not MySQL). An abandoned claim expires after
+    // one interval, so another instance takes over within about two. If the check fails, the job runs anyway:
+    // running twice is safe, not running lets expired data pile up.
+    private long claimRunForThisInterval(TenantIdentifier tenant) {
+        if (!runsOncePerIntervalAcrossInstances()) {
+            return NO_CLAIM;
+        }
+        try {
+            Storage storage = StorageLayer.getStorage(tenant, main);
+            if (!(storage instanceof ActivityLogSQLStorage)) {
+                return NO_CLAIM;
+            }
+            ActivityLogSQLStorage sqlStorage = (ActivityLogSQLStorage) storage;
+            String key = LAST_RUN_KEY_PREFIX + this.jobName;
+            long intervalMillis = intervalMillis();
+            long claimedAt = sqlStorage.startAuditedTransaction(tenant.toAppIdentifier(), con -> {
+                long now = System.currentTimeMillis();
+                KeyValueInfo lastRun = sqlStorage.getKeyValue_Transaction(tenant, con, key);
+                boolean ranElsewhere = lastRun != null && !instanceId.equals(lastRun.value)
+                        && ranWithinInterval(lastRun.createdAtTime, now, intervalMillis);
+                if (!ranElsewhere) {
+                    sqlStorage.setKeyValue_Transaction(tenant, con, key, new KeyValueInfo(instanceId, now));
+                }
+                return AuditedResult.withoutAudit(ranElsewhere ? SKIP : now, CLAIM_JUSTIFICATION);
+            });
+            if (claimedAt == SKIP) {
+                JsonObject data = new JsonObject();
+                data.addProperty("jobName", this.jobName);
+                ProcessState.getInstance(main).addState(
+                        ProcessState.PROCESS_STATE.CRON_TASK_SKIPPED_RAN_ELSEWHERE, null, data);
+                Logging.debug(main, tenant, "Cronjob " + this.jobName
+                        + " skipped: another core instance ran it within its interval");
+            }
+            return claimedAt;
+        } catch (Exception e) {
+            if (wasInterrupted(e)) {
+                return SKIP;
+            }
+            logClaimFailure(tenant, "could not check whether another core instance already ran it, so it runs "
+                    + "here", e);
+            return NO_CLAIM;
+        }
+    }
+
+    // A failed run is released (backdated by an interval) so the next instance retries it. A run cut off by its
+    // deadline is renewed to now: the next pass here starts an interval after this one ends, two intervals after
+    // the claim, and resumes from resumeAt, which another instance taking over would not have.
+    private void settleClaim(PassOutcome outcome, TenantIdentifier tenant, long claimedAt) {
+        if (claimedAt == NO_CLAIM || claimedAt == SKIP) {
+            return;
+        }
+        if (outcome == PassOutcome.FAILED && !Thread.currentThread().isInterrupted()) {
+            rewriteOwnClaim(tenant, claimedAt, claimedAt - intervalMillis(), "release its claim after the run failed");
+        } else if (outcome == PassOutcome.CUT_OFF && !isStopping()) {
+            // the cancel that cut the pass off interrupted this thread, which would fail the transaction at once
+            boolean interrupted = Thread.interrupted();
+            try {
+                rewriteOwnClaim(tenant, claimedAt, System.currentTimeMillis(), "renew its claim after its deadline");
+            } finally {
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+    }
+
+    // Only if the marker is still this claim: another instance may have claimed since. Best effort.
+    private void rewriteOwnClaim(TenantIdentifier tenant, long claimedAt, long newTime, String action) {
+        try {
+            ActivityLogSQLStorage sqlStorage = (ActivityLogSQLStorage) StorageLayer.getStorage(tenant, main);
+            String key = LAST_RUN_KEY_PREFIX + this.jobName;
+            sqlStorage.startAuditedTransaction(tenant.toAppIdentifier(), con -> {
+                KeyValueInfo lastRun = sqlStorage.getKeyValue_Transaction(tenant, con, key);
+                if (lastRun != null && instanceId.equals(lastRun.value) && lastRun.createdAtTime == claimedAt) {
+                    sqlStorage.setKeyValue_Transaction(tenant, con, key, new KeyValueInfo(instanceId, newTime));
+                }
+                return AuditedResult.withoutAudit(null, CLAIM_JUSTIFICATION);
+            });
+        } catch (Exception e) {
+            logClaimFailure(tenant, "could not " + action + "; other core instances run it after its interval", e);
+        }
+    }
+
+    private long intervalMillis() {
+        return TimeUnit.SECONDS.toMillis(this.getIntervalTimeSeconds());
+    }
+
+    private synchronized boolean isStopping() {
+        return stopping;
+    }
+
+    private static final String CLAIM_JUSTIFICATION = "A cron job records which core instance last ran it, so "
+            + "instances sharing a database do not repeat its work in the same interval; this is scheduling "
+            + "bookkeeping, not a change to user-facing state.";
+
+    // a tenant deleted mid-run is expected, so not worth a warning
+    private void logClaimFailure(TenantIdentifier tenant, String what, Exception e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof TenantOrAppNotFoundException) {
+                Logging.debug(main, tenant, "Cronjob " + this.jobName + " " + what + ": " + e);
+                return;
+            }
+        }
+        Logging.warn(main, tenant, "Cronjob " + this.jobName + " " + what + ": " + e);
+    }
+
+    // A claim more than an interval in the future is ignored: a badly wrong clock must not hold the job off.
+    private static boolean ranWithinInterval(long lastRunMillis, long nowMillis, long intervalMillis) {
+        long age = nowMillis - lastRunMillis;
+        return age < intervalMillis && age > -intervalMillis;
     }
 
     /* Job code that sleeps or waits gets an InterruptedException, which clears the flag; restore it and stop. */
