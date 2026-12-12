@@ -23,6 +23,7 @@ import io.supertokens.cronjobs.CronTaskTest;
 import io.supertokens.output.Logging;
 import io.supertokens.pluginInterface.ActiveUsersSQLStorage;
 import io.supertokens.pluginInterface.KeyValueInfo;
+import io.supertokens.pluginInterface.LastActiveRollupBatch;
 import io.supertokens.pluginInterface.Storage;
 import io.supertokens.pluginInterface.auditlog.ActivityLogSQLStorage;
 import io.supertokens.pluginInterface.auditlog.AuditedResult;
@@ -54,13 +55,14 @@ import java.util.concurrent.ConcurrentHashMap;
  *   <li>The fold window is {@code max(watermark - MARGIN, now - retention)}; on a missing watermark it falls
  *   back to {@code now - retention}. Retention comes from {@code activity_log_retention_days} via the
  *   representative tenant.
- *   <li>The window is folded in slices of at most {@link #SLICE_MS}, each in its own transaction that also
- *   advances the watermark to the slice's end (the last slice's watermark is the run-start time, and its fold
- *   stays open-ended like the unsliced fold). One slice must fit
- *   well inside the storage connection's socket timeout: a single unbounded fold over a large backlog would
- *   exceed it, roll back with its watermark, and come back larger on every retry, so the projection would
- *   never catch up. A pass stops after {@link #PASS_BUDGET_MS} and leaves the rest of the backlog (with the
- *   dirty flag set) to the next tick.
+ *   <li>The window is folded in slices of at most {@link #SLICE_MS}, and each slice in batches of at most
+ *   {@code activity_log_rollup_batch_size} users, each batch in its own transaction; the transaction of a slice's
+ *   last batch also advances the watermark to the slice's end (the last slice's watermark is the run-start time,
+ *   and its fold stays open-ended like the unsliced fold). Every statement must fit well inside the storage
+ *   connection's socket timeout: a fold that outlasts it is rolled back with its watermark and retried on every
+ *   pass, so the projection never catches up (core#1531, where one hour held about 466k active users). The
+ *   time window alone doesn't bound that, the number of users in it does, hence the batches. A pass stops after
+ *   {@link #PASS_BUDGET_MS} and leaves the rest of the backlog (with the dirty flag set) to the next tick.
  *   <br>Known, accepted effect of slicing: a slice's reconcile only sees the {@code account_linking} events in
  *   that slice. When a recipe user was active in an earlier slice and linked to a primary user in a later one,
  *   the earlier slice credits the recipe user's own row and the later slice removes it. If a pass stops
@@ -68,9 +70,11 @@ import java.util.concurrent.ConcurrentHashMap;
  *   primary user until a later pass folds the slice with the link. This only happens while a backlog is being
  *   caught up and heals itself; checking each user's current link inside every slice would cost an extra
  *   lookup per folded user on every pass.
- *   <li>Fold, reconcile and the watermark advance of a slice happen in one transaction, and
- *   the watermark advances only when the fold actually ran: a storage whose fold skips because a
- *   concurrent instance holds its rollup lock returns {@code false}, and this pass then leaves the
+ *   <li>The last batch, the reconcile and the watermark advance of a slice happen in one transaction (a pass
+ *   that stops between batches leaves the watermark alone; the next pass re-reads the slice, and its folded
+ *   users cost a lookup each, not a write), and the watermark advances only when the fold actually ran: a
+ *   storage whose fold skips because a concurrent instance holds its rollup lock returns
+ *   {@code SKIPPED}, and this pass then leaves the
  *   watermark where it was (re-arming the dirty flag) so the unfolded window is retried, rather than
  *   advancing past a window it never folded. The
  *   watermark lives in the key-value store under a reserved key, written via the representative tenant and
@@ -131,9 +135,8 @@ public class RollupUserLastActive extends CronTask {
     // 600s interval this is roughly hourly, well inside the retention horizon.
     private static final int BACKSTOP_EVERY_N_TICKS = 6;
 
-    // Upper bound of one fold transaction's window. A normal pass (watermark - MARGIN .. now, about 25 minutes)
-    // is a single slice; only a backlog is split. Measured fold cost is about 1 s per million in-window
-    // activity rows, so an hour of activity stays far below the PostgreSQL plugin's 60 s socket timeout.
+    // Upper bound of one slice's window. A normal pass (watermark - MARGIN .. now, about 25 minutes) is a single
+    // slice; only a backlog is split.
     static final long SLICE_MS = 60 * 60 * 1000L;
 
     // How long one pass may keep folding slices before it yields to the next tick, so a deep backlog
@@ -198,6 +201,11 @@ public class RollupUserLastActive extends CronTask {
         try {
             long runStart = System.currentTimeMillis();
             int retentionDays = Config.getConfig(representative, main).getActivityLogRetentionDays();
+            // Upper bound of users folded per transaction. A fold costs a few random index and heap reads per
+            // active user, so its duration follows the number of users, not of events: on a 40M-user dataset
+            // capped at 3,000 IOPS a batch of 20k took 5-15 s, against the PostgreSQL plugin's 60 s socket
+            // timeout (core#1531).
+            int foldBatchUsers = Config.getConfig(representative, main).getActivityLogRollupBatchSize();
             long retentionMs = retentionDays * 24L * 60L * 60L * 1000L;
 
             List<TenantIdentifier> group = getTenantsInSameUserPool(representative);
@@ -238,37 +246,42 @@ public class RollupUserLastActive extends CronTask {
                 // The rollup consumes the activity log to maintain a derived projection; it emits no audit
                 // events of its own, so it runs through the audited-transaction combinator's zero-event path.
                 // The combinator owns the commit.
-                boolean[] folded = new boolean[1];
-                activityLogStorage.startAuditedTransaction(appIdentifier, con -> {
-                    folded[0] = activeUsersStorage.rollupLastActiveFromActivityLog_Transaction(con, from, foldEnd);
-                    if (folded[0]) {
-                        // Advance the watermark only when the fold actually ran, and only to this slice's end
-                        // (the run-start time for the last slice, not "now after the fold"): the next window
-                        // reaches back to watermark - MARGIN, so under-advancing is always safe. A skipped fold
-                        // (another instance holds the storage's rollup lock) folded nothing on this
-                        // connection, so advancing here would strand the unfolded window — on a null-watermark
-                        // catch-up the deep backlog would never be re-folded, since later windows only reach
-                        // back MARGIN.
-                        activeUsersStorage.setKeyValue_Transaction(representative, con, WATERMARK_KEY,
-                                new KeyValueInfo(String.valueOf(to)));
-                        if (backup != null) {
-                            activeUsersStorage.setKeyValue_Transaction(backup, con, WATERMARK_KEY,
+                // Each batch commits on its own; the transaction of the slice's last batch advances the watermark.
+                LastActiveRollupBatch[] batch = new LastActiveRollupBatch[1];
+                do {
+                    final LastActiveRollupBatch after = batch[0];
+                    activityLogStorage.startAuditedTransaction(appIdentifier, con -> {
+                        batch[0] = activeUsersStorage.rollupLastActiveFromActivityLogBatch_Transaction(con, from,
+                                foldEnd, after, foldBatchUsers);
+                        if (batch[0].outcome == LastActiveRollupBatch.Outcome.DONE) {
+                            // Advance the watermark only when the fold actually ran, and only to this slice's end
+                            // (the run-start time for the last slice, not "now after the fold"): the next window
+                            // reaches back to watermark - MARGIN, so under-advancing is always safe. A skipped fold
+                            // (another instance holds the storage's rollup lock) folded nothing on this
+                            // connection, so advancing here would strand the unfolded window — on a null-watermark
+                            // catch-up the deep backlog would never be re-folded, since later windows only reach
+                            // back MARGIN.
+                            activeUsersStorage.setKeyValue_Transaction(representative, con, WATERMARK_KEY,
                                     new KeyValueInfo(String.valueOf(to)));
-                        }
-                        if (to >= runStart) {
-                            for (TenantIdentifier tenant : futureRows) {
-                                activeUsersStorage.setKeyValue_Transaction(tenant, con, WATERMARK_KEY,
+                            if (backup != null) {
+                                activeUsersStorage.setKeyValue_Transaction(backup, con, WATERMARK_KEY,
                                         new KeyValueInfo(String.valueOf(to)));
                             }
+                            if (to >= runStart) {
+                                for (TenantIdentifier tenant : futureRows) {
+                                    activeUsersStorage.setKeyValue_Transaction(tenant, con, WATERMARK_KEY,
+                                            new KeyValueInfo(String.valueOf(to)));
+                                }
+                            }
                         }
-                    }
-                    return AuditedResult.withoutAudit(null,
-                            "The last-active rollup maintains a derived projection by folding existing "
-                                    + "activity-log events into the user_last_active projection; it consumes the "
-                                    + "audit log rather than producing new events.");
-                });
+                        return AuditedResult.withoutAudit(null,
+                                "The last-active rollup maintains a derived projection by folding existing "
+                                        + "activity-log events into the user_last_active projection; it consumes the "
+                                        + "audit log rather than producing new events.");
+                    });
+                } while (batch[0].outcome == LastActiveRollupBatch.Outcome.MORE);
 
-                if (!folded[0]) {
+                if (batch[0].outcome == LastActiveRollupBatch.Outcome.SKIPPED) {
                     // The fold was skipped (a concurrent instance holds the rollup lock and is folding).
                     // Leave the watermark where the last folded slice put it and stop this pass.
                     break;

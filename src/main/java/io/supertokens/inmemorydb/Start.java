@@ -1745,6 +1745,19 @@ public class Start
     }
 
     @Override
+    public LastActiveRollupBatch rollupLastActiveFromActivityLogBatch_Transaction(TransactionConnection con,
+                                                                              long windowStartMillis,
+                                                                              long windowEndMillis,
+                                                                              LastActiveRollupBatch after,
+                                                                              int maxUsers)
+            throws StorageQueryException {
+        // the in-memory store is small and single-instance: fold the whole window in one batch
+        return rollupLastActiveFromActivityLog_Transaction(con, windowStartMillis, windowEndMillis)
+                ? LastActiveRollupBatch.done()
+                : LastActiveRollupBatch.skipped();
+    }
+
+    @Override
     public boolean doesUserIdExist(TenantIdentifier tenantIdentifier, String userId)
             throws StorageQueryException {
         try {
