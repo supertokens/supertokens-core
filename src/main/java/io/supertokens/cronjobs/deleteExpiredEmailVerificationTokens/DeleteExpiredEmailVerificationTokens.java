@@ -62,6 +62,13 @@ public class DeleteExpiredEmailVerificationTokens extends CronTask {
         ((EmailVerificationSQLStorage) storage).deleteExpiredEmailVerificationTokens();
     }
 
+    // Deletes expired email verification tokens of a database: the same work whichever core instance does it, so
+    // instances sharing the database do it once per interval between them.
+    @Override
+    protected boolean runsOncePerIntervalAcrossInstances() {
+        return true;
+    }
+
     @Override
     public int getIntervalTimeSeconds() {
         if (Main.isTesting) {

@@ -103,7 +103,11 @@ public class ProcessState extends ResourceDistributor.SingletonResource {
      */
     public enum PROCESS_STATE {
         INIT, INIT_FAILURE, STARTED, SHUTTING_DOWN, STOPPED, RETRYING_ACCESS_TOKEN_JWT_VERIFICATION,
-        CRON_TASK_ERROR_LOGGING, WAITING_TO_INIT_STORAGE_MODULE, GET_SESSION_NEW_TOKENS, DEADLOCK_FOUND,
+        CRON_TASK_ERROR_LOGGING,
+        // A cron job skipped its work for a storage (or app) because another core instance on the same database
+        // already did it within the job's interval (CronTask.runsOncePerIntervalAcrossInstances); data: jobName
+        CRON_TASK_SKIPPED_RAN_ELSEWHERE,
+        WAITING_TO_INIT_STORAGE_MODULE, GET_SESSION_NEW_TOKENS, DEADLOCK_FOUND,
         CREATING_NEW_TABLE, SENDING_TELEMETRY, SENT_TELEMETRY, UPDATING_ACCESS_TOKEN_SIGNING_KEYS,
         // StorageLayer.initStoragesInParallel gave up waiting for one or more storages and let boot continue
         // without them (they keep initialising in the background)

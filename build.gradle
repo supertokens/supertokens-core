@@ -27,7 +27,7 @@ java {
     }
 }
 
-version = "12.5.2"
+version = "12.5.3"
 
 repositories {
     mavenCentral()

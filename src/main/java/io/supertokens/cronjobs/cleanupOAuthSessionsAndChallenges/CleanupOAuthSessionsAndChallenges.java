@@ -40,6 +40,13 @@ public class CleanupOAuthSessionsAndChallenges extends CronTask {
         oauthStorage.deleteOAuthLogoutChallengesBefore(System.currentTimeMillis() - 1000 * 60 * 60 * 48); // 48 hours
     }
 
+    // Deletes expired OAuth sessions and challenges of a database: the same work whichever core instance does it, so
+    // instances sharing the database do it once per interval between them.
+    @Override
+    protected boolean runsOncePerIntervalAcrossInstances() {
+        return true;
+    }
+
     @Override
     public int getIntervalTimeSeconds() {
         if (Main.isTesting) {
