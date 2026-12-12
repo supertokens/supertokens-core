@@ -21,26 +21,45 @@ import com.google.gson.JsonParser;
 import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.common.Attributes;
+import io.opentelemetry.api.common.AttributesBuilder;
 import io.opentelemetry.api.logs.LogRecordBuilder;
 import io.opentelemetry.api.logs.Severity;
+import io.opentelemetry.api.metrics.DoubleHistogram;
+import io.opentelemetry.api.metrics.LongCounter;
+import io.opentelemetry.api.metrics.Meter;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.SpanBuilder;
+import io.opentelemetry.api.trace.SpanKind;
+import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.api.trace.Tracer;
 import io.opentelemetry.api.trace.TracerProvider;
 import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator;
 import io.opentelemetry.context.Context;
+import io.opentelemetry.context.Scope;
 import io.opentelemetry.context.propagation.ContextPropagators;
 import io.opentelemetry.exporter.otlp.logs.OtlpGrpcLogRecordExporter;
+import io.opentelemetry.exporter.otlp.metrics.OtlpGrpcMetricExporter;
 import io.opentelemetry.exporter.otlp.trace.OtlpGrpcSpanExporter;
 import io.opentelemetry.sdk.OpenTelemetrySdk;
 import io.opentelemetry.sdk.logs.SdkLoggerProvider;
 import io.opentelemetry.sdk.logs.export.BatchLogRecordProcessor;
+import io.opentelemetry.sdk.metrics.SdkMeterProvider;
+import io.opentelemetry.sdk.metrics.export.PeriodicMetricReader;
 import io.opentelemetry.sdk.resources.Resource;
 import io.opentelemetry.sdk.trace.SdkTracerProvider;
-import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
+import io.opentelemetry.sdk.trace.export.BatchSpanProcessor;
+import io.opentelemetry.semconv.DbAttributes;
+import io.opentelemetry.semconv.ErrorAttributes;
 import io.supertokens.Main;
 import io.supertokens.ResourceDistributor;
 import io.supertokens.config.Config;
 import io.supertokens.output.Logging;
 import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
 import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoundException;
+import io.supertokens.pluginInterface.opentelemetry.ConnectionPoolMetricsRecorder;
+import io.supertokens.pluginInterface.opentelemetry.ConnectionPoolMetricsSupplier;
+import io.supertokens.pluginInterface.opentelemetry.DbSpan;
 import io.supertokens.pluginInterface.opentelemetry.OtelProvider;
 import org.jetbrains.annotations.TestOnly;
 
@@ -48,6 +67,8 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
@@ -55,7 +76,38 @@ import static io.opentelemetry.semconv.ServiceAttributes.SERVICE_NAME;
 
 public class TelemetryProvider extends ResourceDistributor.SingletonResource implements OtelProvider {
 
+    private static final String TRACER_NAME = "supertokens-db";
+    private static final String METER_NAME = "supertokens-db";
+
+    private static final AttributeKey<String> POOL_NAME_KEY =
+            AttributeKey.stringKey("db.client.connection.pool.name");
+    private static final AttributeKey<String> CONNECTION_STATE_KEY =
+            AttributeKey.stringKey("db.client.connection.state");
+    private static final AttributeKey<String> TRANSACTION_ISOLATION_KEY =
+            AttributeKey.stringKey("db.transaction.isolation");
+    private static final AttributeKey<String> TRANSACTION_OUTCOME_KEY =
+            AttributeKey.stringKey("db.transaction.outcome");
+    private static final AttributeKey<Boolean> TRANSACTION_RETRIED_KEY =
+            AttributeKey.booleanKey("db.transaction.retried");
+    private static final AttributeKey<String> TRANSACTION_RETRY_REASON_KEY =
+            AttributeKey.stringKey("db.transaction.retry.reason");
+
+    // Explicit bucket boundaries (in seconds) for our sub-10s DB latency histograms, so
+    // p50/p90/p99 buckets are meaningful instead of the SDK's default (which is tuned for
+    // network-scale latency and puts most DB operations into 2 or 3 buckets).
+    private static final List<Double> DB_DURATION_BUCKETS_SECONDS = List.of(
+            0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0);
+
     private final OpenTelemetry openTelemetry;
+
+    // True when reusing an externally installed GlobalOpenTelemetry (e.g. --javaagent). In
+    // that case the agent already emits JDBC CLIENT spans and HikariCP db.client.connection.*
+    // metrics, so query spans are INTERNAL (nesting cleanly under/over the agent's) and
+    // registerConnectionPoolMetrics hands out the NOOP recorder instead of double-emitting.
+    private final boolean externalAgentActive;
+
+    // Pre-created tracer + instruments. Null iff openTelemetry is null.
+    private final DbInstruments instruments;
 
     public static TelemetryProvider getInstance(Main main) {
         TelemetryProvider instance = null;
@@ -130,26 +182,321 @@ public class TelemetryProvider extends ResourceDistributor.SingletonResource imp
         }
     }
 
+    @Override
+    public boolean isExternalAgentActive() {
+        return externalAgentActive;
+    }
+
+    @Override
+    public DbSpan startDbSpan(String spanName, String dbSystem, String dbNamespace, String operationName,
+            String collectionName, String querySummary, String poolName, boolean isTransaction) {
+        if (openTelemetry == null || instruments == null) {
+            return DbSpan.NOOP;
+        }
+
+        // Without a --javaagent our query spans are the only DB spans in the trace, so they
+        // must be CLIENT to show up as a database dependency in service maps. With an agent
+        // active, the agent itself emits the JDBC CLIENT span; our logical span nests as
+        // INTERNAL so the two do not fight over the dependency edge.
+        SpanKind kind = isTransaction || externalAgentActive ? SpanKind.INTERNAL : SpanKind.CLIENT;
+
+        SpanBuilder builder = instruments.tracer().spanBuilder(spanName).setSpanKind(kind);
+        if (dbSystem != null) {
+            builder.setAttribute(DbAttributes.DB_SYSTEM_NAME, dbSystem);
+        }
+        if (dbNamespace != null) {
+            builder.setAttribute(DbAttributes.DB_NAMESPACE, dbNamespace);
+        }
+        if (operationName != null) {
+            builder.setAttribute(DbAttributes.DB_OPERATION_NAME, operationName);
+        }
+        if (collectionName != null) {
+            builder.setAttribute(DbAttributes.DB_COLLECTION_NAME, collectionName);
+        }
+        if (querySummary != null) {
+            builder.setAttribute(DbAttributes.DB_QUERY_SUMMARY, querySummary);
+        }
+        if (poolName != null) {
+            builder.setAttribute(POOL_NAME_KEY, poolName);
+        }
+
+        Span span = builder.startSpan();
+        Scope scope = span.makeCurrent();
+        return new DbSpanImpl(span, scope);
+    }
+
+    @Override
+    public void recordDbOperationDuration(String dbSystem, String dbNamespace, String operationName,
+            String collectionName, String querySummary, String poolName, String errorSqlState,
+            double durationSeconds) {
+        if (instruments == null) {
+            return;
+        }
+        AttributesBuilder attributes = Attributes.builder();
+        if (dbSystem != null) {
+            attributes.put(DbAttributes.DB_SYSTEM_NAME, dbSystem);
+        }
+        if (dbNamespace != null) {
+            attributes.put(DbAttributes.DB_NAMESPACE, dbNamespace);
+        }
+        if (operationName != null) {
+            attributes.put(DbAttributes.DB_OPERATION_NAME, operationName);
+        }
+        if (collectionName != null) {
+            attributes.put(DbAttributes.DB_COLLECTION_NAME, collectionName);
+        }
+        if (querySummary != null) {
+            attributes.put(DbAttributes.DB_QUERY_SUMMARY, querySummary);
+        }
+        if (poolName != null) {
+            attributes.put(POOL_NAME_KEY, poolName);
+        }
+        if (errorSqlState != null && !errorSqlState.isEmpty()) {
+            attributes.put(DbAttributes.DB_RESPONSE_STATUS_CODE, errorSqlState);
+            attributes.put(ErrorAttributes.ERROR_TYPE, errorSqlState);
+        }
+        instruments.dbOperationDuration().record(durationSeconds, attributes.build());
+    }
+
+    @Override
+    public void recordDbTransaction(String dbSystem, String poolName, String isolationLevel, String outcome,
+            int attempts, double durationSeconds) {
+        if (instruments == null) {
+            return;
+        }
+        AttributesBuilder attributes = Attributes.builder();
+        if (dbSystem != null) {
+            attributes.put(DbAttributes.DB_SYSTEM_NAME, dbSystem);
+        }
+        if (poolName != null) {
+            attributes.put(POOL_NAME_KEY, poolName);
+        }
+        if (isolationLevel != null) {
+            attributes.put(TRANSACTION_ISOLATION_KEY, isolationLevel);
+        }
+        if (outcome != null) {
+            attributes.put(TRANSACTION_OUTCOME_KEY, outcome);
+        }
+        attributes.put(TRANSACTION_RETRIED_KEY, attempts > 1);
+        instruments.dbTransactionDuration().record(durationSeconds, attributes.build());
+    }
+
+    @Override
+    public void recordDbTransactionRetry(String dbSystem, String poolName, String reason) {
+        if (instruments == null) {
+            return;
+        }
+        AttributesBuilder attributes = Attributes.builder();
+        if (dbSystem != null) {
+            attributes.put(DbAttributes.DB_SYSTEM_NAME, dbSystem);
+        }
+        if (poolName != null) {
+            attributes.put(POOL_NAME_KEY, poolName);
+        }
+        if (reason != null) {
+            attributes.put(TRANSACTION_RETRY_REASON_KEY, reason);
+        }
+        instruments.dbTransactionRetries().add(1, attributes.build());
+    }
+
+    @Override
+    public ConnectionPoolMetricsRecorder registerConnectionPoolMetrics(String poolName,
+            ConnectionPoolMetricsSupplier supplier) {
+        // When an external --javaagent is active, its hikaricp instrumentation already emits
+        // db.client.connection.* metrics for the same pools - registering ours would
+        // double-count every gauge. Same when telemetry is disabled entirely.
+        if (externalAgentActive || instruments == null || supplier == null) {
+            return ConnectionPoolMetricsRecorder.NOOP;
+        }
+        final String poolTag = poolName == null ? "unknown" : poolName;
+        final Attributes poolAttributes = Attributes.of(POOL_NAME_KEY, poolTag);
+        final Attributes usedPoolAttributes = Attributes.of(CONNECTION_STATE_KEY, "used", POOL_NAME_KEY, poolTag);
+        final Attributes idlePoolAttributes = Attributes.of(CONNECTION_STATE_KEY, "idle", POOL_NAME_KEY, poolTag);
+        Meter meter = openTelemetry.getMeter(METER_NAME);
+
+        // The observable (gauge) registrations below must be unregistered when the pool goes
+        // away (tenant storage closed), otherwise we keep polling a dead supplier forever.
+        List<AutoCloseable> gaugeRegistrations = new ArrayList<>(4);
+        gaugeRegistrations.add(meter.upDownCounterBuilder("db.client.connection.count")
+                .setDescription("The number of connections that are currently in the state described by "
+                        + "db.client.connection.state.")
+                .setUnit("{connection}")
+                .buildWithCallback(measurement -> {
+                    measurement.record(supplier.getActiveConnections(), usedPoolAttributes);
+                    measurement.record(supplier.getIdleConnections(), idlePoolAttributes);
+                }));
+        gaugeRegistrations.add(meter.upDownCounterBuilder("db.client.connection.pending_requests")
+                .setDescription("The number of current pending requests for an open connection.")
+                .setUnit("{request}")
+                .buildWithCallback(measurement -> measurement.record(supplier.getPendingThreads(), poolAttributes)));
+        gaugeRegistrations.add(meter.upDownCounterBuilder("db.client.connection.max")
+                .setDescription("The maximum number of open connections allowed.")
+                .setUnit("{connection}")
+                .buildWithCallback(measurement -> measurement.record(supplier.getMaxConnections(), poolAttributes)));
+        gaugeRegistrations.add(meter.upDownCounterBuilder("db.client.connection.idle.min")
+                .setDescription("The minimum number of idle open connections allowed.")
+                .setUnit("{connection}")
+                .buildWithCallback(measurement -> measurement.record(supplier.getMinConnections(), poolAttributes)));
+
+        return new ConnectionPoolMetricsRecorder() {
+            private volatile boolean closed = false;
+
+            @Override
+            public void recordConnectionCreatedMillis(long millis) {
+                if (closed) {
+                    return;
+                }
+                instruments.poolCreateTime().record(millis / 1000.0, poolAttributes);
+            }
+
+            @Override
+            public void recordConnectionAcquiredNanos(long nanos) {
+                if (closed) {
+                    return;
+                }
+                instruments.poolWaitTime().record(nanos / 1_000_000_000.0, poolAttributes);
+            }
+
+            @Override
+            public void recordConnectionUsageMillis(long millis) {
+                if (closed) {
+                    return;
+                }
+                instruments.poolUseTime().record(millis / 1000.0, poolAttributes);
+            }
+
+            @Override
+            public void recordConnectionTimeout() {
+                if (closed) {
+                    return;
+                }
+                instruments.poolTimeouts().add(1, poolAttributes);
+            }
+
+            @Override
+            public void close() {
+                if (closed) {
+                    return;
+                }
+                closed = true;
+                for (AutoCloseable registration : gaugeRegistrations) {
+                    try {
+                        registration.close();
+                    } catch (Exception ignored) {
+                        // a failed unregister must not break pool shutdown
+                    }
+                }
+            }
+        };
+    }
+
+    /**
+     * Holds the tracer and all OTel instruments this provider pre-creates, so the hot paths
+     * never re-resolve them from the provider. All components are non-null whenever
+     * {@link #create} returned a value.
+     */
+    private record DbInstruments(Tracer tracer, DoubleHistogram dbOperationDuration,
+            DoubleHistogram dbTransactionDuration, LongCounter dbTransactionRetries,
+            DoubleHistogram poolWaitTime, DoubleHistogram poolUseTime, DoubleHistogram poolCreateTime,
+            LongCounter poolTimeouts) {
+
+        static DbInstruments create(OpenTelemetry openTelemetry) {
+            if (openTelemetry == null) {
+                return null;
+            }
+            Tracer tracer = openTelemetry.getTracer(TRACER_NAME);
+            Meter meter = openTelemetry.getMeter(METER_NAME);
+            return new DbInstruments(
+                    tracer,
+                    meter.histogramBuilder("db.client.operation.duration")
+                            .setDescription("Duration of database client operations.")
+                            .setUnit("s")
+                            .setExplicitBucketBoundariesAdvice(DB_DURATION_BUCKETS_SECONDS)
+                            .build(),
+                    meter.histogramBuilder("supertokens.db.transaction.duration")
+                            .setDescription("Total duration of SuperTokens database transactions including retries.")
+                            .setUnit("s")
+                            .setExplicitBucketBoundariesAdvice(DB_DURATION_BUCKETS_SECONDS)
+                            .build(),
+                    meter.counterBuilder("supertokens.db.transaction.retries")
+                            .setDescription("Number of SuperTokens database transaction retries due to "
+                                    + "serialization, deadlock, or lock contention.")
+                            .setUnit("{retry}")
+                            .build(),
+                    meter.histogramBuilder("db.client.connection.wait_time")
+                            .setDescription("Time spent waiting to acquire a connection from the pool.")
+                            .setUnit("s")
+                            .setExplicitBucketBoundariesAdvice(DB_DURATION_BUCKETS_SECONDS)
+                            .build(),
+                    meter.histogramBuilder("db.client.connection.use_time")
+                            .setDescription("Time a connection is used before being returned to the pool.")
+                            .setUnit("s")
+                            .setExplicitBucketBoundariesAdvice(DB_DURATION_BUCKETS_SECONDS)
+                            .build(),
+                    meter.histogramBuilder("db.client.connection.create_time")
+                            .setDescription("Time spent establishing a new database connection.")
+                            .setUnit("s")
+                            .setExplicitBucketBoundariesAdvice(DB_DURATION_BUCKETS_SECONDS)
+                            .build(),
+                    meter.counterBuilder("db.client.connection.timeouts")
+                            .setDescription("Number of database connection acquisition timeouts.")
+                            .setUnit("{timeout}")
+                            .build());
+        }
+    }
+
+    /** A {@link DbSpan} backed by a real OTel span. */
+    private static final class DbSpanImpl implements DbSpan {
+        private final Span span;
+        private final Scope scope;
+        private boolean ended = false;
+
+        DbSpanImpl(Span span, Scope scope) {
+            this.span = span;
+            this.scope = scope;
+        }
+
+        @Override
+        public void setAttribute(String key, String value) {
+            if (key != null && value != null) {
+                span.setAttribute(key, value);
+            }
+        }
+
+        @Override
+        public void setAttribute(String key, long value) {
+            if (key != null) {
+                span.setAttribute(key, value);
+            }
+        }
+
+        @Override
+        public void recordError(String sqlState, Throwable error) {
+            if (error != null) {
+                span.recordException(error);
+            }
+            span.setStatus(StatusCode.ERROR, error == null ? null : error.getMessage());
+            if (sqlState != null) {
+                span.setAttribute(DbAttributes.DB_RESPONSE_STATUS_CODE, sqlState);
+            }
+            // error.type: the SQL state when we have one, else the exception's class name
+            span.setAttribute(ErrorAttributes.ERROR_TYPE,
+                    sqlState != null ? sqlState : error != null ? error.getClass().getName() : "unknown");
+        }
+
+        @Override
+        public void close() {
+            if (ended) {
+                return;
+            }
+            ended = true;
+            scope.close(); // restore the caller's context first
+            span.end();
+        }
+    }
+
     private static OpenTelemetry initializeOpenTelemetry(Main main) {
         String collectorUri = Config.getBaseConfig(main).getOtelCollectorConnectionURI();
-
-        // If a real OpenTelemetry SDK is already installed globally (e.g. by the
-        // --javaagent), reuse it instead of building a duplicate. We must detect
-        // this via the tracer provider, NOT via equals(noop()): GlobalOpenTelemetry
-        // wraps whatever is set in a private ObfuscatedOpenTelemetry that does not
-        // override equals(), so get().equals(OpenTelemetry.noop()) is NEVER true --
-        // even when nothing real was installed and the wrapper merely delegates to
-        // noop. The wrapper does delegate getTracerProvider(), so comparing against
-        // the noop tracer provider correctly distinguishes "agent installed" from
-        // "no agent". Without this, the agent-less path silently returns the noop
-        // SDK and exports nothing.
-        OpenTelemetry global = GlobalOpenTelemetry.get();
-        if (global != null && global.getTracerProvider() != TracerProvider.noop()) {
-            Logging.info(main, TenantIdentifier.BASE_TENANT,
-                    "OpenTelemetry: reusing externally-installed global SDK (e.g. --javaagent); "
-                            + "the core's built-in exporter is not used.", true);
-            return global; // already initialized by a real SDK
-        }
 
         if (collectorUri == null || collectorUri.isEmpty()) {
             Logging.info(main, TenantIdentifier.BASE_TENANT,
@@ -157,14 +504,17 @@ public class TelemetryProvider extends ResourceDistributor.SingletonResource imp
             return null;
         }
 
+        // If a TelemetryProvider was already initialized for another Main instance (tests
+        // spin up several), reuse its SDK instead of building (and exporting from) a second.
+        TelemetryProvider existing = getInstance(main);
+        if (existing != null && existing.openTelemetry != null) {
+            return existing.openTelemetry; // already initialized
+        }
+
         String serviceName = resolveServiceName();
         Logging.info(main, TenantIdentifier.BASE_TENANT,
-                "OpenTelemetry telemetry enabled: exporting spans and logs to " + collectorUri
+                "OpenTelemetry telemetry enabled: exporting traces, logs and metrics to " + collectorUri
                         + " as service.name=" + serviceName, true);
-
-        if (getInstance(main) != null && getInstance(main).openTelemetry != null) {
-            return getInstance(main).openTelemetry; // already initialized
-        }
 
         Resource resource = Resource.getDefault().toBuilder()
                 .put(SERVICE_NAME, serviceName)
@@ -173,14 +523,27 @@ public class TelemetryProvider extends ResourceDistributor.SingletonResource imp
         SdkTracerProvider sdkTracerProvider =
                 SdkTracerProvider.builder()
                         .setResource(resource)
-                        .addSpanProcessor(SimpleSpanProcessor.create(OtlpGrpcSpanExporter.builder()
+                        .addSpanProcessor(BatchSpanProcessor.builder(OtlpGrpcSpanExporter.builder()
                                 .setEndpoint(collectorUri) // otel collector
-                                .build()))
+                                .build()).build())
+                        .build();
+
+        SdkMeterProvider sdkMeterProvider =
+                SdkMeterProvider.builder()
+                        .setResource(resource)
+                        .registerMetricReader(
+                                PeriodicMetricReader.builder(
+                                                OtlpGrpcMetricExporter.builder()
+                                                        .setEndpoint(collectorUri)
+                                                        .build())
+                                        .setInterval(resolveMetricExportIntervalMs(), TimeUnit.MILLISECONDS)
+                                        .build())
                         .build();
 
         OpenTelemetrySdk sdk =
                 OpenTelemetrySdk.builder()
                         .setTracerProvider(sdkTracerProvider)
+                        .setMeterProvider(sdkMeterProvider)
                         .setPropagators(ContextPropagators.create(W3CTraceContextPropagator.getInstance()))
                         .setLoggerProvider(
                                 SdkLoggerProvider.builder()
@@ -195,9 +558,39 @@ public class TelemetryProvider extends ResourceDistributor.SingletonResource imp
                                         .build())
                         .build();
 
-        // Add hook to close SDK, which flushes logs
+        // Install the SDK globally so GlobalOpenTelemetry.get() resolves to it even without
+        // --javaagent (MethodSpanner and the javaagent-less instrumentation read the global).
+        // set() throws IllegalStateException when something else got there first (e.g. another
+        // Main in tests); that is fine - every core code path uses the instance field, not the
+        // global.
+        try {
+            GlobalOpenTelemetry.set(sdk);
+        } catch (IllegalStateException ignored) {
+            // global already set; our local SDK remains fully functional
+        }
+
+        // Add hook to close SDK, which flushes logs, spans and metrics
         Runtime.getRuntime().addShutdownHook(new Thread(sdk::close));
         return sdk;
+    }
+
+    /**
+     * @return the metric export interval in milliseconds, from the {@code OTEL_METRIC_EXPORT_INTERVAL}
+     * env var when it parses to a positive long, else the OTel default of one minute.
+     */
+    private static long resolveMetricExportIntervalMs() {
+        String interval = System.getenv("OTEL_METRIC_EXPORT_INTERVAL");
+        if (interval != null && !interval.isEmpty()) {
+            try {
+                long parsed = Long.parseLong(interval.trim());
+                if (parsed > 0) {
+                    return parsed;
+                }
+            } catch (NumberFormatException ignored) {
+                // fall through to the default below
+            }
+        }
+        return 60_000L;
     }
 
     /**
@@ -248,13 +641,59 @@ public class TelemetryProvider extends ResourceDistributor.SingletonResource imp
     }
 
     public static void closeTelemetry(Main main) {
-        OpenTelemetry telemetry = getInstance(main).openTelemetry;
-        if (telemetry instanceof OpenTelemetrySdk) {
-            ((OpenTelemetrySdk) telemetry).close();
+        TelemetryProvider provider = getInstance(main);
+        if (provider == null) {
+            return;
+        }
+        OpenTelemetry telemetry = provider.openTelemetry;
+        if (telemetry instanceof OpenTelemetrySdk sdk) {
+            sdk.close();
+        }
+        if (Main.isTesting && !provider.externalAgentActive && telemetry instanceof OpenTelemetrySdk) {
+            // Give the next test's Main a clean global, otherwise it would see this Main's
+            // (now closed) SDK installed globally and mistake it for an external agent.
+            GlobalOpenTelemetry.resetForTest();
         }
     }
 
     private TelemetryProvider(Main main) {
-        openTelemetry = initializeOpenTelemetry(main);
+        // If a real OpenTelemetry SDK is already installed globally (e.g. by the
+        // --javaagent), reuse it instead of building a duplicate. We must detect
+        // this via the tracer provider, NOT via equals(noop()): GlobalOpenTelemetry
+        // wraps whatever is set in a private ObfuscatedOpenTelemetry that does not
+        // override equals(), so get().equals(OpenTelemetry.noop()) is NEVER true --
+        // even when nothing real was installed and the wrapper merely delegates to
+        // noop. The wrapper does delegate getTracerProvider(), so comparing against
+        // the noop tracer provider correctly distinguishes "agent installed" from
+        // "no agent". Without this, the agent-less path silently returns the noop
+        // SDK and exports nothing.
+        OpenTelemetry global = GlobalOpenTelemetry.get();
+        OpenTelemetry otel;
+        boolean external;
+        if (global != null && global.getTracerProvider() != TracerProvider.noop()) {
+            Logging.info(main, TenantIdentifier.BASE_TENANT,
+                    "OpenTelemetry: reusing externally-installed global SDK (e.g. --javaagent); "
+                            + "the core's built-in exporter is not used.", true);
+            external = true;
+            otel = global;
+        } else {
+            external = false;
+            otel = initializeOpenTelemetry(main);
+        }
+        this.openTelemetry = otel;
+        this.externalAgentActive = external;
+        this.instruments = DbInstruments.create(otel);
+    }
+
+    /**
+     * Test-only: builds a provider over a caller-supplied OpenTelemetry (typically an
+     * in-memory SDK wired to in-process exporters), without touching the collector, the
+     * environment or the global instance.
+     */
+    @TestOnly
+    public TelemetryProvider(OpenTelemetry openTelemetry, boolean externalAgentActive) {
+        this.openTelemetry = openTelemetry;
+        this.externalAgentActive = externalAgentActive;
+        this.instruments = DbInstruments.create(openTelemetry);
     }
 }
