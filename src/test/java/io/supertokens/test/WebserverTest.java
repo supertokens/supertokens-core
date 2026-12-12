@@ -47,6 +47,10 @@ import java.io.IOException;
 import java.net.ConnectException;
 import java.net.InetAddress;
 import java.net.SocketTimeoutException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpResponse;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -81,6 +85,28 @@ public class WebserverTest extends Mockito {
     @Before
     public void beforeEach() {
         Utils.reset();
+    }
+
+    @Test
+    public void testHttp2AndHttp11OnSamePort() throws Exception {
+        TestingProcess process = TestingProcessManager.startIsolatedProcess(new String[]{"../"});
+        try {
+            assertNotNull(process.checkOrWaitForEvent(PROCESS_STATE.STARTED));
+            int port = Config.getBaseConfig(process.getProcess()).getPort(process.getProcess());
+            URI uri = URI.create("http://localhost:" + port + "/apiversion");
+            for (HttpClient.Version protocol : HttpClient.Version.values()) {
+                try (HttpClient client = HttpClient.newBuilder().version(protocol).build()) {
+                    var request = java.net.http.HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(5)).build();
+                    var response = client.send(request, HttpResponse.BodyHandlers.ofString());
+                    assertEquals(protocol, response.version()); // Do not accept a silent fallback to HTTP/1.1.
+                    assertEquals(200, response.statusCode());
+                    assertTrue(response.body().contains("\"versions\""));
+                }
+            }
+        } finally {
+            process.kill();
+            assertNotNull(process.checkOrWaitForEvent(PROCESS_STATE.STOPPED));
+        }
     }
 
     // Initialise two routes with the same path, different RID and query each and check that routing is happening

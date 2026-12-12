@@ -236,6 +236,8 @@ The `activity_log.payload` column changes from `TEXT` to `JSONB` (structured lif
 ALTER TABLE activity_log ALTER COLUMN payload TYPE JSONB USING payload::jsonb;
 ```
 
+- Core accepts cleartext HTTP/2 (h2c) and HTTP/1.1 on the same port. Existing SDKs need no changes. Upgrade all Core replicas before configuring clients or Istio to require h2c.
+
 ## [12.2.0]
 
 - **Upgrade note: the core now verifies the database schema at startup and, with `schema_check_strict_mode: true` (default), refuses to start until the manual migrations from the CHANGELOGs are applied**
