@@ -29,6 +29,7 @@ import io.supertokens.pluginInterface.KeyValueInfo;
 import io.supertokens.pluginInterface.Storage;
 import io.supertokens.pluginInterface.multitenancy.*;
 import io.supertokens.storageLayer.StorageLayer;
+import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.Rule;
@@ -63,6 +64,21 @@ public class CronjobRunsOnceAcrossInstancesTest {
         Utils.afterTesting();
     }
 
+    // Probes are never registered with Cronjobs, so stopping a core does not stop their storage worker pools.
+    private static final List<CronTask> PROBES = Collections.synchronizedList(new ArrayList<>());
+
+    @After
+    public void stopProbes() throws Exception {
+        Method stopStorageWork = CronTask.class.getDeclaredMethod("stopStorageWork");
+        stopStorageWork.setAccessible(true);
+        synchronized (PROBES) {
+            for (CronTask probe : PROBES) {
+                stopStorageWork.invoke(probe);
+            }
+            PROBES.clear();
+        }
+    }
+
     @Before
     public void beforeEach() {
         Utils.reset();
@@ -73,6 +89,9 @@ public class CronjobRunsOnceAcrossInstancesTest {
         final Set<AppIdentifier> appsRun = Collections.synchronizedSet(new HashSet<>());
         final AtomicBoolean failNextRun = new AtomicBoolean(false);
         final AtomicBoolean errorNextRun = new AtomicBoolean(false);
+        // the next pass is cut off as its deadline would cut it off; cutOffAt is when
+        final AtomicBoolean cutOffNextRun = new AtomicBoolean(false);
+        volatile long cutOffAt;
         final Set<TenantIdentifier> failingTenants = Collections.synchronizedSet(new HashSet<>());
         final AtomicInteger tenantRuns = new AtomicInteger();
         private final boolean onceAcrossInstances;
@@ -87,6 +106,7 @@ public class CronjobRunsOnceAcrossInstancesTest {
         CountingJob(String jobName, Main main, List<List<TenantIdentifier>> tenantsInfo, boolean isPerApp,
                     boolean onceAcrossInstances, int intervalSeconds, long workMillis) {
             super(jobName, main, tenantsInfo, isPerApp);
+            PROBES.add(this);
             this.onceAcrossInstances = onceAcrossInstances;
             this.intervalSeconds = intervalSeconds;
             this.workMillis = workMillis;
@@ -127,6 +147,11 @@ public class CronjobRunsOnceAcrossInstancesTest {
         }
 
         private void work() throws InterruptedException {
+            if (cutOffNextRun.getAndSet(false)) {
+                Thread.sleep(20);
+                cutOffAt = System.currentTimeMillis();
+                throw new InterruptedException("simulated deadline");
+            }
             if (errorNextRun.getAndSet(false)) {
                 throw new NoSuchMethodError("simulated Error from this pass's work");
             }
@@ -438,6 +463,29 @@ public class CronjobRunsOnceAcrossInstancesTest {
             allFail.run();
             retry.run();
             assertEquals(2, retry.tenantRuns.get());
+        } finally {
+            stopQuietly(process, true);
+        }
+    }
+
+    @Test
+    public void aPassCutOffByItsDeadlineRenewsItsClaimSoItCanResume() throws Exception {
+        TestingProcessManager.TestingProcess process = startCore();
+        try {
+            Main main = process.getProcess();
+            String jobName = uniqueJobName();
+            CountingJob cutOff = CountingJob.perStorage(jobName, main);
+            CountingJob other = CountingJob.perStorage(jobName, main);
+            long before = System.currentTimeMillis();
+
+            cutOff.cutOffNextRun.set(true);
+            cutOff.run();
+
+            KeyValueInfo marker = readMarker(main, TenantIdentifier.BASE_TENANT, jobName);
+            assertTrue(cutOff.cutOffAt > before);
+            assertTrue(marker.createdAtTime >= cutOff.cutOffAt);
+            other.run();
+            assertEquals(0, other.runs.get());
         } finally {
             stopQuietly(process, true);
         }

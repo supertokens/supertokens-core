@@ -158,10 +158,10 @@ public abstract class CronTask extends ResourceDistributor.SingletonResource imp
                     if (claimedAt == SKIP) {
                         continue;
                     }
-                    boolean release = true; // stays true if an Error escapes
+                    PassOutcome outcome = PassOutcome.FAILED; // stays FAILED if an Error escapes
                     try {
                         doTaskPerApp(app);
-                        release = false;
+                        outcome = PassOutcome.COMPLETED;
                     } catch (Exception e) {
                         ProcessState.getInstance(main).addState(ProcessState.PROCESS_STATE.CRON_TASK_ERROR_LOGGING, e);
                         Logging.error(main, app.getAsPublicTenantIdentifier(),
@@ -170,7 +170,7 @@ public abstract class CronTask extends ResourceDistributor.SingletonResource imp
                             main.wakeUpMainThreadToShutdown();
                         }
                     } finally {
-                        releaseClaimIfFailed(release, appTenant, claimedAt);
+                        settleClaim(outcome, appTenant, claimedAt);
                     }
                 }
             } else {
@@ -222,25 +222,26 @@ public abstract class CronTask extends ResourceDistributor.SingletonResource imp
         if (claimedAt == SKIP) {
             return;
         }
-        boolean release = true; // stays true if an Error escapes
+        PassOutcome outcome = PassOutcome.FAILED; // stays FAILED if an Error escapes
         try {
-            release = doStorageWork(tenants, threwQuitProgramException);
+            outcome = doStorageWork(tenants, threwQuitProgramException);
         } finally {
-            releaseClaimIfFailed(release, representative, claimedAt);
+            settleClaim(outcome, representative, claimedAt);
         }
     }
 
-    // Returns whether the claim should be released: only if the run failed as a whole (the per-storage task, or
-    // every tenant). One failing tenant would otherwise switch the dedup off for its whole storage. A pass cut off
-    // by its deadline keeps the claim, so this instance resumes from resumeAt instead of another starting over.
-    private boolean doStorageWork(List<TenantIdentifier> tenants, AtomicBoolean threwQuitProgramException) {
+    private enum PassOutcome { COMPLETED, FAILED, CUT_OFF }
+
+    // FAILED only if the run failed as a whole (the per-storage task, or every tenant): one failing tenant would
+    // otherwise switch the dedup off for its whole storage.
+    private PassOutcome doStorageWork(List<TenantIdentifier> tenants, AtomicBoolean threwQuitProgramException) {
         TenantIdentifier representative = tenants.get(0);
         boolean perStorageFailed = false;
         try {
             doTaskPerStorage(representative, StorageLayer.getStorage(representative, main));
         } catch (Exception e) {
             if (wasInterrupted(e)) {
-                return false;
+                return PassOutcome.CUT_OFF;
             }
             reportError(representative, e, threwQuitProgramException);
             perStorageFailed = true;
@@ -254,7 +255,7 @@ public abstract class CronTask extends ResourceDistributor.SingletonResource imp
         int failedTenants = 0;
         for (int k = 0; k < n; k++) {
             if (Thread.currentThread().isInterrupted()) {
-                return false;
+                return PassOutcome.CUT_OFF;
             }
             int i = (start + k) % n;
             // Where the next pass starts if this tenant is cut off: at this tenant, so it gets the next pass's full
@@ -265,7 +266,7 @@ public abstract class CronTask extends ResourceDistributor.SingletonResource imp
                 doTaskPerTenant(tenants.get(i));
             } catch (Exception e) {
                 if (wasInterrupted(e)) {
-                    return false;
+                    return PassOutcome.CUT_OFF;
                 }
                 reportError(tenants.get(i), e, threwQuitProgramException);
                 failedTenants++;
@@ -273,7 +274,7 @@ public abstract class CronTask extends ResourceDistributor.SingletonResource imp
         }
         // every tenant got its turn: the next pass starts from the top again
         resumeAt.remove(representative);
-        return perStorageFailed || (n > 0 && failedTenants == n);
+        return perStorageFailed || (n > 0 && failedTenants == n) ? PassOutcome.FAILED : PassOutcome.COMPLETED;
     }
 
     // Opt in when the job's work is the same whichever instance does it, so instances sharing a database only need
@@ -302,7 +303,7 @@ public abstract class CronTask extends ResourceDistributor.SingletonResource imp
             }
             ActivityLogSQLStorage sqlStorage = (ActivityLogSQLStorage) storage;
             String key = LAST_RUN_KEY_PREFIX + this.jobName;
-            long intervalMillis = TimeUnit.SECONDS.toMillis(this.getIntervalTimeSeconds());
+            long intervalMillis = intervalMillis();
             long claimedAt = sqlStorage.startAuditedTransaction(tenant.toAppIdentifier(), con -> {
                 long now = System.currentTimeMillis();
                 KeyValueInfo lastRun = sqlStorage.getKeyValue_Transaction(tenant, con, key);
@@ -332,34 +333,51 @@ public abstract class CronTask extends ResourceDistributor.SingletonResource imp
         }
     }
 
-    // Not when interrupted: the pass was cut off (this instance resumes it) or the core is stopping.
-    private void releaseClaimIfFailed(boolean failed, TenantIdentifier tenant, long claimedAt) {
-        if (failed && !Thread.currentThread().isInterrupted()) {
-            releaseClaim(tenant, claimedAt);
-        }
-    }
-
-    // Backdates the claim by an interval so the next instance runs the job. Only if it is still our claim.
-    private void releaseClaim(TenantIdentifier tenant, long claimedAt) {
+    // A failed run is released (backdated by an interval) so the next instance retries it. A run cut off by its
+    // deadline is renewed to now: the next pass here starts an interval after this one ends, two intervals after
+    // the claim, and resumes from resumeAt, which another instance taking over would not have.
+    private void settleClaim(PassOutcome outcome, TenantIdentifier tenant, long claimedAt) {
         if (claimedAt == NO_CLAIM || claimedAt == SKIP) {
             return;
         }
+        if (outcome == PassOutcome.FAILED && !Thread.currentThread().isInterrupted()) {
+            rewriteOwnClaim(tenant, claimedAt, claimedAt - intervalMillis(), "release its claim after the run failed");
+        } else if (outcome == PassOutcome.CUT_OFF && !isStopping()) {
+            // the cancel that cut the pass off interrupted this thread, which would fail the transaction at once
+            boolean interrupted = Thread.interrupted();
+            try {
+                rewriteOwnClaim(tenant, claimedAt, System.currentTimeMillis(), "renew its claim after its deadline");
+            } finally {
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+    }
+
+    // Only if the marker is still this claim: another instance may have claimed since. Best effort.
+    private void rewriteOwnClaim(TenantIdentifier tenant, long claimedAt, long newTime, String action) {
         try {
             ActivityLogSQLStorage sqlStorage = (ActivityLogSQLStorage) StorageLayer.getStorage(tenant, main);
             String key = LAST_RUN_KEY_PREFIX + this.jobName;
-            long intervalMillis = TimeUnit.SECONDS.toMillis(this.getIntervalTimeSeconds());
             sqlStorage.startAuditedTransaction(tenant.toAppIdentifier(), con -> {
                 KeyValueInfo lastRun = sqlStorage.getKeyValue_Transaction(tenant, con, key);
                 if (lastRun != null && instanceId.equals(lastRun.value) && lastRun.createdAtTime == claimedAt) {
-                    sqlStorage.setKeyValue_Transaction(tenant, con, key,
-                            new KeyValueInfo(instanceId, claimedAt - intervalMillis));
+                    sqlStorage.setKeyValue_Transaction(tenant, con, key, new KeyValueInfo(instanceId, newTime));
                 }
                 return AuditedResult.withoutAudit(null, CLAIM_JUSTIFICATION);
             });
         } catch (Exception e) {
-            logClaimFailure(tenant, "could not release its claim after the run failed; other core instances "
-                    + "run it after its interval", e);
+            logClaimFailure(tenant, "could not " + action + "; other core instances run it after its interval", e);
         }
+    }
+
+    private long intervalMillis() {
+        return TimeUnit.SECONDS.toMillis(this.getIntervalTimeSeconds());
+    }
+
+    private synchronized boolean isStopping() {
+        return stopping;
     }
 
     private static final String CLAIM_JUSTIFICATION = "A cron job records which core instance last ran it, so "
