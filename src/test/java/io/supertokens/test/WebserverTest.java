@@ -55,6 +55,9 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.*;
 
@@ -102,6 +105,92 @@ public class WebserverTest extends Mockito {
                     assertEquals(200, response.statusCode());
                     assertTrue(response.body().contains("\"versions\""));
                 }
+            }
+        } finally {
+            process.kill();
+            assertNotNull(process.checkOrWaitForEvent(PROCESS_STATE.STOPPED));
+        }
+    }
+
+    @Test
+    public void testHttp2MultiplexesConcurrentRequestsOnSharedConnection() throws Exception {
+        TestingProcess process = TestingProcessManager.startIsolatedProcess(new String[]{"../"});
+        try {
+            assertNotNull(process.checkOrWaitForEvent(PROCESS_STATE.STARTED));
+            int port = Config.getBaseConfig(process.getProcess()).getPort(process.getProcess());
+
+            CountDownLatch bothInHandler = new CountDownLatch(2);
+            Webserver.getInstance(process.getProcess()).addAPI(new WebserverAPI(process.getProcess(), "") {
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                public String getPath() {
+                    return "/test-h2-mux";
+                }
+
+                @Override
+                protected boolean checkAPIKey(HttpServletRequest req) {
+                    return false;
+                }
+
+                @Override
+                protected boolean versionNeeded(HttpServletRequest req) {
+                    return false;
+                }
+
+                @Override
+                protected void doGet(HttpServletRequest req, HttpServletResponse resp)
+                        throws IOException, ServletException {
+                    bothInHandler.countDown();
+                    try {
+                        if (!bothInHandler.await(5, TimeUnit.SECONDS)) {
+                            sendTextResponse(500, "requests did not overlap", resp);
+                            return;
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        sendTextResponse(500, "interrupted", resp);
+                        return;
+                    }
+                    sendTextResponse(200, req.getParameter("id") + ":" + req.getRemotePort(), resp);
+                }
+            });
+
+            try (HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_2).build()) {
+                // Warm up the h2c upgrade so subsequent async requests multiplex on the cached HTTP/2 connection.
+                var warmupReq = java.net.http.HttpRequest
+                        .newBuilder(URI.create("http://localhost:" + port + "/apiversion"))
+                        .timeout(Duration.ofSeconds(5))
+                        .build();
+                var warmupResp = client.send(warmupReq, HttpResponse.BodyHandlers.ofString());
+                assertEquals(HttpClient.Version.HTTP_2, warmupResp.version());
+                assertEquals(200, warmupResp.statusCode());
+
+                var reqA = java.net.http.HttpRequest
+                        .newBuilder(URI.create("http://localhost:" + port + "/test-h2-mux?id=a"))
+                        .timeout(Duration.ofSeconds(5))
+                        .build();
+                var reqB = java.net.http.HttpRequest
+                        .newBuilder(URI.create("http://localhost:" + port + "/test-h2-mux?id=b"))
+                        .timeout(Duration.ofSeconds(5))
+                        .build();
+
+                CompletableFuture<HttpResponse<String>> futA =
+                        client.sendAsync(reqA, HttpResponse.BodyHandlers.ofString());
+                CompletableFuture<HttpResponse<String>> futB =
+                        client.sendAsync(reqB, HttpResponse.BodyHandlers.ofString());
+
+                HttpResponse<String> respA = futA.get(10, TimeUnit.SECONDS);
+                HttpResponse<String> respB = futB.get(10, TimeUnit.SECONDS);
+
+                assertEquals(HttpClient.Version.HTTP_2, respA.version());
+                assertEquals(HttpClient.Version.HTTP_2, respB.version());
+                assertEquals(200, respA.statusCode());
+                assertEquals(200, respB.statusCode());
+                assertTrue("unexpected body A: " + respA.body(), respA.body().startsWith("a:"));
+                assertTrue("unexpected body B: " + respB.body(), respB.body().startsWith("b:"));
+                assertEquals("both overlapped requests must share one TCP connection",
+                        respA.body().substring(2), respB.body().substring(2));
             }
         } finally {
             process.kill();

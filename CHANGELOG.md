@@ -19,6 +19,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   overwritten, and the pass starts from the stored progress, or from an hour back when there is none.
 - Per-database cronjobs pick their representative tenant predictably: the public app's public tenant when the
   database has it, otherwise the public tenant of the first app by name. Before, it depended on hash order.
+- Core accepts cleartext HTTP/2 (h2c) and HTTP/1.1 on the same port. Existing SDKs need no changes. Upgrade all Core
+  replicas before configuring clients or Istio to require h2c.
 
 ## [12.5.1]
 
@@ -235,8 +237,6 @@ The `activity_log.payload` column changes from `TEXT` to `JSONB` (structured lif
 ```sql
 ALTER TABLE activity_log ALTER COLUMN payload TYPE JSONB USING payload::jsonb;
 ```
-
-- Core accepts cleartext HTTP/2 (h2c) and HTTP/1.1 on the same port. Existing SDKs need no changes. Upgrade all Core replicas before configuring clients or Istio to require h2c.
 
 ## [12.2.0]
 
