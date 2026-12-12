@@ -45,13 +45,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.Assert.*;
 
 /*
- * Cron jobs that opt into runsOncePerIntervalAcrossInstances do their work for a storage (or app) once per interval
- * between all core instances on the same database (supertokens-core#1520).
- *
- * Two kinds of "other instance" are used: a second core process (the in-memory database is shared by every core in
- * the JVM), and a second job object with the same name inside one core. A job object picks its instance id when it
- * is created, so two objects behave like two instances, and inside one core they also share the storage's key lock,
- * which is what the race test needs. Every test uses its own job name, so markers never leak between tests.
+ * "Another instance" is either a second core (the in-memory database is shared by every core in the JVM) or a
+ * second job object with the same name: each object has its own instance id. Each test uses its own job name.
  */
 public class CronjobRunsOnceAcrossInstancesTest {
 
@@ -73,15 +68,11 @@ public class CronjobRunsOnceAcrossInstancesTest {
         Utils.reset();
     }
 
-    /* A job that counts its passes, per storage or per app. */
     static class CountingJob extends CronTask {
         final AtomicInteger runs = new AtomicInteger();
         final Set<AppIdentifier> appsRun = Collections.synchronizedSet(new HashSet<>());
-        // when set, the next pass throws instead of finishing its work
         final AtomicBoolean failNextRun = new AtomicBoolean(false);
-        // when set, the next pass throws an Error (as a plugin/core version mismatch would), not an Exception
         final AtomicBoolean errorNextRun = new AtomicBoolean(false);
-        // tenants whose per-tenant task always fails
         final Set<TenantIdentifier> failingTenants = Collections.synchronizedSet(new HashSet<>());
         final AtomicInteger tenantRuns = new AtomicInteger();
         private final boolean onceAcrossInstances;
@@ -177,8 +168,7 @@ public class CronjobRunsOnceAcrossInstancesTest {
         return StorageLayer.getStorage(tenant, main).getKeyValue(tenant, markerKey(jobName));
     }
 
-    // Skips of the given job only: the built-in cleanup jobs also run when a test core starts, and with two cores
-    // on one database they skip too.
+    // filtered by job: the built-in cleanup jobs also skip when two test cores share a database
     private static long skips(Main main, String jobName) {
         return ProcessState.getInstance(main)
                 .getEventsByName(ProcessState.PROCESS_STATE.CRON_TASK_SKIPPED_RAN_ELSEWHERE).stream()
@@ -202,8 +192,7 @@ public class CronjobRunsOnceAcrossInstancesTest {
         return process;
     }
 
-    // Used in finally blocks, so it never throws over the test's own failure. A core that another still-running
-    // core shares the database with is stopped without wiping the data.
+    // never throws, so it cannot hide the test's own failure from a finally block
     private static void stopQuietly(TestingProcessManager.TestingProcess process, boolean wipeData) {
         try {
             process.kill(wipeData);
@@ -235,7 +224,6 @@ public class CronjobRunsOnceAcrossInstancesTest {
 
     @Test
     public void anInstanceIsNeverHeldBackByItsOwnClaim() throws Exception {
-        // A single core already spaces its own runs an interval apart; its marker must not change that.
         TestingProcessManager.TestingProcess process = startCore();
         try {
             String jobName = uniqueJobName();
@@ -254,7 +242,6 @@ public class CronjobRunsOnceAcrossInstancesTest {
 
     @Test
     public void runsWhenTheLastClaimIsOlderThanTheInterval() throws Exception {
-        // The instance that claimed the last run has gone away: once the interval is over, another one takes over.
         TestingProcessManager.TestingProcess process = startCore();
         try {
             Main main = process.getProcess();
@@ -288,7 +275,6 @@ public class CronjobRunsOnceAcrossInstancesTest {
             job.run();
 
             assertEquals(0, job.runs.get());
-            // a skipped run leaves the other instance's claim as it was
             KeyValueInfo marker = readMarker(main, TenantIdentifier.BASE_TENANT, jobName);
             assertEquals("other-instance", marker.value);
             assertEquals(claimedAt, marker.createdAtTime);
@@ -299,8 +285,6 @@ public class CronjobRunsOnceAcrossInstancesTest {
 
     @Test
     public void aClaimSlightlyInTheFutureCountsButOneAnIntervalAheadIsIgnored() throws Exception {
-        // Another instance's clock running ahead by less than an interval still holds the job off; a claim more than
-        // an interval in the future comes from a clock that is badly off and must not hold the job off for that long.
         TestingProcessManager.TestingProcess process = startCore();
         try {
             Main main = process.getProcess();
@@ -385,7 +369,6 @@ public class CronjobRunsOnceAcrossInstancesTest {
 
     @Test
     public void aClaimWhoseWorkFailedIsReleasedSoTheNextInstanceRetries() throws Exception {
-        // Without the release, every other instance would skip until the failed claim is an interval old.
         TestingProcessManager.TestingProcess process = startCore();
         try {
             Main main = process.getProcess();
@@ -407,7 +390,6 @@ public class CronjobRunsOnceAcrossInstancesTest {
 
     @Test
     public void aClaimWhoseWorkThrewAnErrorIsReleasedToo() throws Exception {
-        // An Error (not an Exception) escaping the work must not leave a claim that holds every other instance off.
         TestingProcessManager.TestingProcess process = startCore();
         try {
             Main main = process.getProcess();
@@ -428,7 +410,6 @@ public class CronjobRunsOnceAcrossInstancesTest {
 
     @Test
     public void oneFailingTenantDoesNotReleaseTheClaimForTheWholeStorage() throws Exception {
-        // Otherwise one broken tenant would make every instance rerun the storage's whole job every interval.
         TestingProcessManager.TestingProcess process = startCore(true);
         try {
             Main main = process.getProcess();
@@ -449,7 +430,7 @@ public class CronjobRunsOnceAcrossInstancesTest {
             assertEquals(0, other.tenantRuns.get());
             assertEquals(1, skips(main, jobName));
 
-            // but when every tenant fails, the run failed as a whole, and the claim is released
+            // every tenant failing is a failed run, so that does release the claim
             String allFailJob = uniqueJobName();
             CountingJob allFail = new CountingJob(allFailJob, main, oneStorage, false, true, ONE_HOUR, 0);
             CountingJob retry = new CountingJob(allFailJob, main, oneStorage, false, true, ONE_HOUR, 0);
@@ -472,7 +453,6 @@ public class CronjobRunsOnceAcrossInstancesTest {
             int instances = 6;
             List<CountingJob> jobs = new ArrayList<>();
             for (int i = 0; i < instances; i++) {
-                // each object has its own instance id, so each acts as a separate instance
                 jobs.add(new CountingJob(jobName, main, false, true, ONE_HOUR, 0));
             }
 
@@ -506,8 +486,6 @@ public class CronjobRunsOnceAcrossInstancesTest {
 
     @Test
     public void builtInCleanupJobRunsOnceBetweenTwoCores() throws Exception {
-        // DeleteExpiredSessions is one of the jobs that opt in: of two cores on one database, the one that checks
-        // second leaves the interval's pass to the other.
         String jobName = "RemoveOldSessions";
         TestingProcessManager.TestingProcess first = startCore();
         TestingProcessManager.TestingProcess second = startCore();
@@ -524,7 +502,6 @@ public class CronjobRunsOnceAcrossInstancesTest {
             DeleteExpiredSessions.getInstance(first.getProcess()).run();
             DeleteExpiredSessions.getInstance(second.getProcess()).run();
 
-            // the core holding the claim runs again (its own claim never holds it back); the other one skips
             assertEquals(skipsAtStart + 1,
                     skips(first.getProcess(), jobName) + skips(second.getProcess(), jobName));
         } finally {
@@ -535,8 +512,6 @@ public class CronjobRunsOnceAcrossInstancesTest {
 
     @Test
     public void exactlyTheExpiredDataCleanupJobsOptIn() throws Exception {
-        // Jobs that keep per-instance state or must run on every instance (config sync, telemetry, license check,
-        // bulk import, the last-active rollup, backfill) must keep running everywhere.
         TestingProcessManager.TestingProcess process = startCore();
         try {
             Method optsIn = CronTask.class.getDeclaredMethod("runsOncePerIntervalAcrossInstances");

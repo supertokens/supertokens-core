@@ -59,8 +59,6 @@ public class DeleteExpiredTotpTokens extends CronTask {
                 "Cron DeleteExpiredTotpTokens deleted " + deletedCount + " expired TOTP codes");
     }
 
-    // Deletes expired TOTP data of each tenant of a database: the same work whichever core instance does it, so
-    // instances sharing the database do it once per interval between them.
     @Override
     protected boolean runsOncePerIntervalAcrossInstances() {
         return true;

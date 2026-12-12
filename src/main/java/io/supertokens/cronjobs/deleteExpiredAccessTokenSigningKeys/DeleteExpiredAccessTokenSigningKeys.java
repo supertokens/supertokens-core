@@ -57,8 +57,6 @@ public class DeleteExpiredAccessTokenSigningKeys extends CronTask {
         AccessTokenSigningKey.getInstance(app, main).cleanExpiredAccessTokenSigningKeys();
     }
 
-    // Deletes expired access token signing keys of an app: the same work whichever core instance does it, so instances
-    // sharing the database do it once per interval between them.
     @Override
     protected boolean runsOncePerIntervalAcrossInstances() {
         return true;
