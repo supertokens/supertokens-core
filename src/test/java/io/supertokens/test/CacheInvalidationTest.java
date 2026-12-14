@@ -159,12 +159,16 @@ public class CacheInvalidationTest {
             awaitListening(a);
             awaitListening(b);
             Main coreB = b.getProcess();
-            // read once, so the other core caches "no features" (for 4 hours)
+            // a stored value, read once, so the other core caches "no features" (for 4 hours); a missing row is
+            // not cached, every read of it goes to the database
+            writeEnabledFeatures(a.getProcess(), "[]", false);
             assertEquals(0, FeatureFlag.getInstance(coreB).getEnabledFeatures().length);
+            ProcessState.getInstance(coreB).clear();
 
             // what EEFeatureFlag does when the license changes, without the license server round trip
             writeEnabledFeatures(a.getProcess(), "[\"MULTI_TENANCY\"]", true);
-            waitUntil("the other core sees the new features", () -> hasMultitenancy(coreB));
+            assertNotNull(b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.CACHE_INVALIDATION_APPLIED, 5000));
+            assertTrue(hasMultitenancy(coreB));
 
             // control: the same write without the message stays invisible to the other core's cache
             writeEnabledFeatures(a.getProcess(), "[]", false);
