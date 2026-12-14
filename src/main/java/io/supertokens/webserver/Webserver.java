@@ -356,6 +356,15 @@ public class Webserver extends ResourceDistributor.SingletonResource {
         }
     }
 
+    // Set on the threads of the HTTP/2 stream pools (see H2cEndpoint).
+    private static final ThreadLocal<Boolean> ON_HTTP2_STREAM_POOL = new ThreadLocal<>();
+
+    // Whether the calling thread is one of an HTTP/2 stream pool rather than of a connector's own pool, so that pool
+    // saturation can be measured per pool.
+    public static boolean isOnHttp2StreamPool() {
+        return Boolean.TRUE.equals(ON_HTTP2_STREAM_POOL.get());
+    }
+
     // A connector endpoint that runs HTTP/2 streams on a pool of their own. Tomcat hands each HTTP/2 stream to the
     // connector's executor as soon as its headers arrive, and reads the connection's later frames, request bodies
     // included, with another task on that same executor. If every pool thread holds a stream waiting for its body,
@@ -376,9 +385,13 @@ public class Webserver extends ResourceDistributor.SingletonResource {
             // Same settings as the connector's own pool, except that its threads are only started when needed, so a
             // server without HTTP/2 clients keeps no extra idle threads.
             TaskQueue queue = new TaskQueue(getMaxQueueSize());
+            TaskThreadFactory threadFactory = new TaskThreadFactory(getName() + "-h2-exec-", getDaemon(),
+                    getThreadPriority());
             streamExecutor = new ThreadPoolExecutor(0, getMaxThreads(), getThreadsMaxIdleTime(),
-                    TimeUnit.MILLISECONDS, queue, new TaskThreadFactory(getName() + "-h2-exec-", getDaemon(),
-                    getThreadPriority()));
+                    TimeUnit.MILLISECONDS, queue, worker -> threadFactory.newThread(() -> {
+                        ON_HTTP2_STREAM_POOL.set(Boolean.TRUE);
+                        worker.run();
+                    }));
             queue.setParent(streamExecutor);
         }
 

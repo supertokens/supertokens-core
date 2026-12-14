@@ -64,6 +64,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.*;
 
@@ -486,6 +487,107 @@ public class WebserverTest extends Mockito {
             process.kill();
             assertNotNull(process.checkOrWaitForEvent(PROCESS_STATE.STOPPED));
         }
+    }
+
+    // HTTP/2 streams run on a pool of their own, so the per-CUD cap must judge saturation per pool: a request is
+    // capped only while the pool it runs on has fewer free threads than the reserve, whatever the other pool holds.
+    @Test
+    public void testConcurrencyCapMeasuresSaturationPerPool() throws Exception {
+        Utils.setValueInConfig("max_server_pool_size", "10");
+        Utils.setValueInConfig("concurrency_cap_reserved_pool_percent", "25"); // capped above 8 in flight
+        Utils.setValueInConfig("max_concurrent_requests_per_cud", "2");
+        TestingProcess process = TestingProcessManager.startIsolatedProcess(new String[]{"../"});
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            assertNotNull(process.checkOrWaitForEvent(PROCESS_STATE.STARTED));
+            int port = Config.getBaseConfig(process.getProcess()).getPort(process.getProcess());
+            AtomicInteger inHandler = new AtomicInteger();
+            Webserver.getInstance(process.getProcess()).addAPI(new WebserverAPI(process.getProcess(), "") {
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                public String getPath() {
+                    return "/test-h2-cap";
+                }
+
+                @Override
+                protected boolean checkAPIKey(HttpServletRequest req) {
+                    return true;
+                }
+
+                @Override
+                protected boolean versionNeeded(HttpServletRequest req) {
+                    return false;
+                }
+
+                @Override
+                protected void doGet(HttpServletRequest req, HttpServletResponse resp)
+                        throws IOException, ServletException {
+                    if (!"fast".equals(req.getParameter("mode"))) {
+                        inHandler.incrementAndGet();
+                        try {
+                            release.await(20, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    sendTextResponse(200, req.getProtocol(), resp);
+                }
+            });
+
+            URI slow = URI.create("http://localhost:" + port + "/test-h2-cap?mode=slow");
+            URI fast = URI.create("http://localhost:" + port + "/test-h2-cap?mode=fast");
+            List<CompletableFuture<HttpResponse<String>>> held = new ArrayList<>();
+            try (HttpClient h1 = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
+                 HttpClient h2 = HttpClient.newBuilder().version(HttpClient.Version.HTTP_2).build()) {
+                assertEquals(HttpClient.Version.HTTP_2, h2.send(java.net.http.HttpRequest.newBuilder(
+                                URI.create("http://localhost:" + port + "/apiversion")).build(),
+                        HttpResponse.BodyHandlers.ofString()).version());
+
+                // 5 of the 10 HTTP/1.1 threads and 3 of the 10 HTTP/2 stream threads are busy
+                holdRequests(h1, slow, 5, held, inHandler, 5);
+                holdRequests(h2, slow, 3, held, inHandler, 8);
+                HttpResponse<String> response = h2.send(java.net.http.HttpRequest.newBuilder(fast)
+                        .timeout(Duration.ofSeconds(10)).build(), HttpResponse.BodyHandlers.ofString());
+                assertEquals(HttpClient.Version.HTTP_2, response.version());
+                assertEquals("neither pool is saturated: " + response.body(), 200, response.statusCode());
+
+                // 8 of the 10 HTTP/2 stream threads are busy: the next is capped over HTTP/2, not over HTTP/1.1
+                holdRequests(h2, slow, 5, held, inHandler, 13);
+                response = h2.send(java.net.http.HttpRequest.newBuilder(fast)
+                        .timeout(Duration.ofSeconds(10)).build(), HttpResponse.BodyHandlers.ofString());
+                assertEquals(HttpClient.Version.HTTP_2, response.version());
+                assertEquals(response.body(), 429, response.statusCode());
+                response = h1.send(java.net.http.HttpRequest.newBuilder(fast)
+                        .timeout(Duration.ofSeconds(10)).build(), HttpResponse.BodyHandlers.ofString());
+                assertEquals(HttpClient.Version.HTTP_1_1, response.version());
+                assertEquals("the HTTP/1.1 pool is not saturated: " + response.body(), 200, response.statusCode());
+
+                release.countDown();
+                for (CompletableFuture<HttpResponse<String>> future : held) {
+                    assertEquals(200, future.get(30, TimeUnit.SECONDS).statusCode());
+                }
+            }
+        } finally {
+            release.countDown();
+            process.kill();
+            assertNotNull(process.checkOrWaitForEvent(PROCESS_STATE.STOPPED));
+        }
+    }
+
+    // Sends count requests that block in the handler, and waits until inHandler reaches expectedInHandler.
+    private static void holdRequests(HttpClient client, URI uri, int count,
+                                     List<CompletableFuture<HttpResponse<String>>> held, AtomicInteger inHandler,
+                                     int expectedInHandler) throws InterruptedException {
+        for (int i = 0; i < count; i++) {
+            held.add(client.sendAsync(java.net.http.HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(30))
+                    .build(), HttpResponse.BodyHandlers.ofString()));
+        }
+        long deadline = System.currentTimeMillis() + 15000;
+        while (inHandler.get() < expectedInHandler && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20);
+        }
+        assertEquals(expectedInHandler, inHandler.get());
     }
 
     // Sends a raw request and returns the first line of the response, or "" if the connection closes without one.
