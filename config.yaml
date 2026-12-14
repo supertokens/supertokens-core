@@ -63,6 +63,11 @@ core_config_version: 0
 # are not served. If false, mismatches are only logged and just the queries touching the missing schema fail.
 # schema_check_strict_mode:
 
+# (OPTIONAL | Default: true) boolean value. If true, core instances that share a database tell each other right away
+# when an app's or tenant's configuration or the license changes, so the others reload it instead of waiting for
+# their periodic refresh. Uses one extra database connection per database.
+# cache_invalidation_notifications_enabled:
+
 # (OPTIONAL | Default: 120) int value. How long (seconds) the core waits at startup for a tenant storage to
 # initialise, counted from when its own initialisation starts. A storage that takes longer is logged as an error
 # and startup continues without it, while it keeps initialising in the background. The base storage is always

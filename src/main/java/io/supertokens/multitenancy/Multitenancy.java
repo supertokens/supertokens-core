@@ -33,6 +33,7 @@ import com.google.gson.JsonObject;
 import io.supertokens.Main;
 import io.supertokens.ResourceDistributor;
 import io.supertokens.authRecipe.AuthRecipe;
+import io.supertokens.cacheInvalidation.CacheInvalidation;
 import io.supertokens.config.Config;
 import io.supertokens.config.CoreConfig;
 import io.supertokens.featureflag.EE_FEATURES;
@@ -69,6 +70,7 @@ import io.supertokens.pluginInterface.multitenancy.exceptions.DuplicateThirdPart
 import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoundException;
 import io.supertokens.pluginInterface.multitenancy.sqlStorage.MultitenancySQLStorage;
 import io.supertokens.pluginInterface.passwordless.exception.DuplicatePhoneNumberException;
+import io.supertokens.pluginInterface.sqlStorage.TransactionConnection;
 import io.supertokens.pluginInterface.thirdparty.exception.DuplicateThirdPartyUserException;
 import io.supertokens.pluginInterface.accountinfo.AccountInfoStorage;
 import io.supertokens.pluginInterface.useridmapping.LockedUser;
@@ -470,7 +472,7 @@ public class Multitenancy extends ResourceDistributor.SingletonResource {
         boolean creationInSharedDbSucceeded = false;
         List<TenantIdentifier> tenantsThatChanged = new ArrayList<>();
         try {
-            StorageLayer.getMultitenancyStorage(main).createTenant(newTenant);
+            createTenantInBaseStorage(main, newTenant);
             creationInSharedDbSucceeded = true;
             // Use the fast refresh path that skips the expensive normalized config diff.
             // We know exactly which tenant changed — it's the one we just created.
@@ -490,7 +492,7 @@ public class Multitenancy extends ResourceDistributor.SingletonResource {
             if (!creationInSharedDbSucceeded) {
                 try {
                     if (userIdMappingDisablingTargets.isEmpty()) {
-                        StorageLayer.getMultitenancyStorage(main).overwriteTenantConfig(newTenant);
+                        overwriteTenantConfigInBaseStorage(main, newTenant);
                     } else {
                         UserIdMappingOptOut.overwriteTenantConfigDisablingUserIdMapping(main, newTenant,
                                 userIdMappingDisablingTargets);
@@ -539,6 +541,91 @@ public class Multitenancy extends ResourceDistributor.SingletonResource {
         }
     }
 
+    // The base storage writes of a tenant, app or connection URI domain. Each runs in its own transaction together
+    // with the message that tells the other core instances sharing the base database to reload the tenant list.
+
+    private static final String TENANT_CONFIG_WRITE_NOT_AUDITED = "tenant config writes are not audit events; the "
+            + "transaction carries the message telling the other core instances to reload the tenant configs.";
+
+    private static void createTenantInBaseStorage(Main main, TenantConfig newTenant)
+            throws DuplicateTenantException, DuplicateThirdPartyIdException, DuplicateClientTypeException,
+            StorageQueryException {
+        MultitenancySQLStorage base = (MultitenancySQLStorage) StorageLayer.getMultitenancyStorage(main);
+        try {
+            ((ActivityLogSQLStorage) base).startAuditedTransaction(newTenant.tenantIdentifier.toAppIdentifier(),
+                    con -> {
+                        try {
+                            base.createTenant_Transaction(con, newTenant);
+                        } catch (DuplicateTenantException | DuplicateThirdPartyIdException |
+                                 DuplicateClientTypeException e) {
+                            throw new StorageTransactionLogicException(e);
+                        }
+                        CacheInvalidation.publishTenantConfigChange_Transaction(main, base, con,
+                                newTenant.tenantIdentifier);
+                        return AuditedResult.withoutAudit(null, TENANT_CONFIG_WRITE_NOT_AUDITED);
+                    });
+        } catch (StorageTransactionLogicException e) {
+            if (e.actualException instanceof DuplicateTenantException) {
+                throw (DuplicateTenantException) e.actualException;
+            }
+            if (e.actualException instanceof DuplicateThirdPartyIdException) {
+                throw (DuplicateThirdPartyIdException) e.actualException;
+            }
+            if (e.actualException instanceof DuplicateClientTypeException) {
+                throw (DuplicateClientTypeException) e.actualException;
+            }
+            throw new StorageQueryException(e.actualException);
+        }
+    }
+
+    private static void overwriteTenantConfigInBaseStorage(Main main, TenantConfig newTenant)
+            throws TenantOrAppNotFoundException, DuplicateThirdPartyIdException, DuplicateClientTypeException,
+            StorageQueryException {
+        MultitenancySQLStorage base = (MultitenancySQLStorage) StorageLayer.getMultitenancyStorage(main);
+        try {
+            ((ActivityLogSQLStorage) base).startAuditedTransaction(newTenant.tenantIdentifier.toAppIdentifier(),
+                    con -> {
+                        try {
+                            base.overwriteTenantConfig_Transaction(con, newTenant);
+                        } catch (DuplicateThirdPartyIdException | DuplicateClientTypeException e) {
+                            throw new StorageTransactionLogicException(e);
+                        }
+                        CacheInvalidation.publishTenantConfigChange_Transaction(main, base, con,
+                                newTenant.tenantIdentifier);
+                        return AuditedResult.withoutAudit(null, TENANT_CONFIG_WRITE_NOT_AUDITED);
+                    });
+        } catch (StorageTransactionLogicException e) {
+            if (e.actualException instanceof TenantOrAppNotFoundException) {
+                throw (TenantOrAppNotFoundException) e.actualException;
+            }
+            if (e.actualException instanceof DuplicateThirdPartyIdException) {
+                throw (DuplicateThirdPartyIdException) e.actualException;
+            }
+            if (e.actualException instanceof DuplicateClientTypeException) {
+                throw (DuplicateClientTypeException) e.actualException;
+            }
+            throw new StorageQueryException(e.actualException);
+        }
+    }
+
+    private interface BaseStorageDelete {
+        boolean delete(MultitenancySQLStorage base, TransactionConnection con) throws StorageQueryException;
+    }
+
+    private static boolean deleteInBaseStorage(Main main, TenantIdentifier deleted, BaseStorageDelete delete)
+            throws StorageQueryException {
+        MultitenancySQLStorage base = (MultitenancySQLStorage) StorageLayer.getMultitenancyStorage(main);
+        try {
+            return ((ActivityLogSQLStorage) base).startAuditedTransaction(deleted.toAppIdentifier(), con -> {
+                boolean didExist = delete.delete(base, con);
+                CacheInvalidation.publishTenantConfigChange_Transaction(main, base, con, deleted);
+                return AuditedResult.withoutAudit(didExist, TENANT_CONFIG_WRITE_NOT_AUDITED);
+            });
+        } catch (StorageTransactionLogicException e) {
+            throw new StorageQueryException(e.actualException);
+        }
+    }
+
     public static boolean deleteTenant(TenantIdentifier tenantIdentifier, Main main)
             throws TenantOrAppNotFoundException, CannotDeleteNullTenantException, StorageQueryException {
         if (tenantIdentifier.getTenantId().equals(TenantIdentifier.DEFAULT_TENANT_ID)) {
@@ -551,7 +638,8 @@ public class Multitenancy extends ResourceDistributor.SingletonResource {
             // we ignore this since it may have been that past deletion attempt deleted this successfully,
             // but not from the main table.
         }
-        boolean didExist = StorageLayer.getMultitenancyStorage(main).deleteTenantInfoInBaseStorage(tenantIdentifier);
+        boolean didExist = deleteInBaseStorage(main, tenantIdentifier,
+                (base, con) -> base.deleteTenantInfoInBaseStorage_Transaction(con, tenantIdentifier));
         MultitenancyHelper.getInstance(main).refreshTenantsInCoreBasedOnChangesInCoreConfigOrIfTenantListChanged(true);
         return didExist;
     }
@@ -573,7 +661,8 @@ public class Multitenancy extends ResourceDistributor.SingletonResource {
             // we ignore this since it may have been that past deletion attempt deleted this successfully,
             // but not from the main table.
         }
-        boolean didExist = StorageLayer.getMultitenancyStorage(main).deleteAppInfoInBaseStorage(appIdentifier);
+        boolean didExist = deleteInBaseStorage(main, appIdentifier.getAsPublicTenantIdentifier(),
+                (base, con) -> base.deleteAppInfoInBaseStorage_Transaction(con, appIdentifier));
         MultitenancyHelper.getInstance(main).refreshTenantsInCoreBasedOnChangesInCoreConfigOrIfTenantListChanged(true);
         return didExist;
     }
@@ -609,8 +698,8 @@ public class Multitenancy extends ResourceDistributor.SingletonResource {
             // we ignore this since it may have been that past deletion attempt deleted this successfully,
             // but not from the main table.
         }
-        boolean didExist = StorageLayer.getMultitenancyStorage(main)
-                .deleteConnectionUriDomainInfoInBaseStorage(connectionUriDomain);
+        boolean didExist = deleteInBaseStorage(main, new TenantIdentifier(connectionUriDomain, null, null),
+                (base, con) -> base.deleteConnectionUriDomainInfoInBaseStorage_Transaction(con, connectionUriDomain));
         MultitenancyHelper.getInstance(main).refreshTenantsInCoreBasedOnChangesInCoreConfigOrIfTenantListChanged(true);
         return didExist;
     }

@@ -138,6 +138,15 @@ public class CoreConfig {
                     + "schema fail. (Default: true)")
     private boolean schema_check_strict_mode = true;
 
+    @EnvName("CACHE_INVALIDATION_NOTIFICATIONS_ENABLED")
+    @ConfigYamlOnly
+    @JsonProperty
+    @ConfigDescription(
+            "If true, core instances that share a database tell each other right away when an app's or tenant's "
+                    + "configuration or the license changes, so the others reload it instead of waiting for their "
+                    + "periodic refresh. Uses one extra database connection per database. (Default: true)")
+    private boolean cache_invalidation_notifications_enabled = true;
+
     @EnvName("STORAGE_INIT_TIMEOUT_SECONDS")
     @ConfigYamlOnly
     @JsonProperty
@@ -904,6 +913,10 @@ public class CoreConfig {
 
     public boolean isTelemetryDisabled() {
         return disable_telemetry;
+    }
+
+    public boolean isCacheInvalidationNotificationsEnabled() {
+        return cache_invalidation_notifications_enabled;
     }
 
     public String getInfoLogPath(Main main) {

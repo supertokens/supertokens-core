@@ -13,6 +13,7 @@ import com.google.gson.JsonPrimitive;
 import io.supertokens.authRecipe.ApproximateUserCount;
 import io.supertokens.Main;
 import io.supertokens.ProcessState;
+import io.supertokens.cacheInvalidation.CacheInvalidation;
 import io.supertokens.cronjobs.Cronjobs;
 import io.supertokens.cronjobs.telemetry.Telemetry;
 import io.supertokens.ee.cronjobs.EELicenseCheck;
@@ -25,9 +26,12 @@ import io.supertokens.httpRequest.HttpResponseException;
 import io.supertokens.multitenancy.Multitenancy;
 import io.supertokens.output.Logging;
 import io.supertokens.pluginInterface.*;
+import io.supertokens.pluginInterface.auditlog.ActivityLogSQLStorage;
+import io.supertokens.pluginInterface.auditlog.AuditedResult;
 import io.supertokens.pluginInterface.authRecipe.AuthRecipeStorage;
 import io.supertokens.pluginInterface.dashboard.sqlStorage.DashboardSQLStorage;
 import io.supertokens.pluginInterface.exceptions.StorageQueryException;
+import io.supertokens.pluginInterface.exceptions.StorageTransactionLogicException;
 import io.supertokens.pluginInterface.multitenancy.AppIdentifier;
 import io.supertokens.pluginInterface.multitenancy.TenantConfig;
 import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
@@ -36,6 +40,7 @@ import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoun
 import io.supertokens.pluginInterface.oauth.OAuthStorage;
 import io.supertokens.pluginInterface.saml.SAMLStorage;
 import io.supertokens.pluginInterface.session.sqlStorage.SessionSQLStorage;
+import io.supertokens.pluginInterface.sqlStorage.SQLStorage;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.utils.Utils;
 import io.supertokens.version.Version;
@@ -613,9 +618,28 @@ public class EEFeatureFlag implements io.supertokens.featureflag.EEFeatureFlagIn
         Arrays.stream(features).forEach(ee_features -> json.add(new JsonPrimitive(ee_features.toString())));
         //Logging.debug(main, appIdentifier.getAsPublicTenantIdentifier(),
         //      "Saving new feature flag in database: " + json);
-        StorageLayer.getStorage(this.appIdentifier.getAsPublicTenantIdentifier(), main)
-                .setKeyValue(this.appIdentifier.getAsPublicTenantIdentifier(), FEATURE_FLAG_KEY_IN_DB,
-                        new KeyValueInfo(json.toString()));
+        Storage storage = StorageLayer.getStorage(this.appIdentifier.getAsPublicTenantIdentifier(), main);
+        KeyValueInfo value = new KeyValueInfo(json.toString());
+        if (storage instanceof SQLStorage sqlStorage && storage instanceof ActivityLogSQLStorage) {
+            // the other core instances sharing this database hear of the change once it commits
+            try {
+                ((ActivityLogSQLStorage) sqlStorage).startAuditedTransaction(this.appIdentifier, con -> {
+                    sqlStorage.setKeyValue_Transaction(this.appIdentifier.getAsPublicTenantIdentifier(), con,
+                            FEATURE_FLAG_KEY_IN_DB, value);
+                    CacheInvalidation.publishFeatureFlagChange_Transaction(main, sqlStorage, con, this.appIdentifier);
+                    return AuditedResult.withoutAudit(null, "the enabled features follow the license and are not an "
+                            + "audit event; the transaction carries the message telling the other core instances to "
+                            + "reload them.");
+                });
+            } catch (StorageTransactionLogicException e) {
+                if (e.actualException instanceof TenantOrAppNotFoundException) {
+                    throw (TenantOrAppNotFoundException) e.actualException;
+                }
+                throw new StorageQueryException(e.actualException);
+            }
+        } else {
+            storage.setKeyValue(this.appIdentifier.getAsPublicTenantIdentifier(), FEATURE_FLAG_KEY_IN_DB, value);
+        }
         this.enabledFeaturesValueReadFromDbTime = System.currentTimeMillis();
         this.enabledFeaturesFromDb = features;
     }

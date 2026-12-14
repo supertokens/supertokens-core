@@ -20,6 +20,7 @@ import com.google.gson.JsonObject;
 import io.supertokens.Main;
 import io.supertokens.ProcessState;
 import io.supertokens.ResourceDistributor;
+import io.supertokens.cacheInvalidation.CacheInvalidation;
 import io.supertokens.config.Config;
 import io.supertokens.cronjobs.Cronjobs;
 import io.supertokens.featureflag.FeatureFlag;
@@ -412,6 +413,8 @@ public class MultitenancyHelper extends ResourceDistributor.SingletonResource {
     public void refreshCronjobs() {
         List<List<TenantIdentifier>> list = StorageLayer.getTenantsWithUniqueUserPoolId(main);
         Cronjobs.getInstance(main).setTenantsInfo(list);
+        // the set of databases may have changed with the tenants
+        CacheInvalidation.getInstance(main).syncSubscriptions();
     }
 
     public TenantConfig[] getAllTenants() {

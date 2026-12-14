@@ -180,6 +180,25 @@ public class MultitenancyQueries {
         });
     }
 
+    public static void createTenantConfig_Transaction(Start start, Connection sqlCon, TenantConfig tenantConfig)
+            throws SQLException, StorageQueryException {
+        executeCreateTenantQueries(start, sqlCon, tenantConfig);
+    }
+
+    public static boolean deleteTenantConfig_Transaction(Start start, Connection sqlCon,
+                                                         TenantIdentifier tenantIdentifier)
+            throws SQLException, StorageQueryException {
+        String QUERY = "DELETE FROM " + Config.getConfig(start).getTenantConfigsTable()
+                + " WHERE connection_uri_domain = ? AND app_id = ? AND tenant_id = ?";
+
+        int numRows = update(sqlCon, QUERY, pst -> {
+            pst.setString(1, tenantIdentifier.getConnectionUriDomain());
+            pst.setString(2, tenantIdentifier.getAppId());
+            pst.setString(3, tenantIdentifier.getTenantId());
+        });
+        return numRows > 0;
+    }
+
     public static boolean deleteTenantConfig(Start start, TenantIdentifier tenantIdentifier)
             throws StorageQueryException {
         try {
