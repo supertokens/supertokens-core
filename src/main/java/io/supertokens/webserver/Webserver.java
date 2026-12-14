@@ -257,7 +257,7 @@ public class Webserver extends ResourceDistributor.SingletonResource {
         connector.setPort(Config.getBaseConfig(main).getPort(main));
         connector.setProperty("address", Config.getBaseConfig(main).getHost(main));
 
-        connector.addUpgradeProtocol(new Http2Protocol());
+        connector.addUpgradeProtocol(new H2cProtocol(Config.getBaseConfig(main).getMaxThreadPoolSize()));
 
         tomcat.setConnector(connector);
 
@@ -271,6 +271,7 @@ public class Webserver extends ResourceDistributor.SingletonResource {
             adminConnector.setProperty("maxThreads", baseConfig.getAdminMaxThreadPoolSize() + "");
             adminConnector.setPort(baseConfig.getAdminPort());
             adminConnector.setProperty("address", baseConfig.getHost(main));
+            adminConnector.addUpgradeProtocol(new H2cProtocol(baseConfig.getAdminMaxThreadPoolSize()));
             tomcat.getService().addConnector(adminConnector);
         }
 
@@ -313,6 +314,29 @@ public class Webserver extends ResourceDistributor.SingletonResource {
         tomcatReference = new TomcatReference(tomcat, context);
 
         setupRoutes();
+    }
+
+    // Cleartext HTTP/2 (h2c) next to HTTP/1.1 on a connector: prior-knowledge HTTP/2 and the HTTP/1.1 Upgrade
+    // handshake.
+    private static class H2cProtocol extends Http2Protocol {
+        H2cProtocol(int maxThreads) {
+            // Tomcat's defaults execute 20 streams per connection and queue the rest inside the connection, however
+            // many pool threads are free. Let a connection use the whole pool, and advertise no more streams than
+            // that, so the pool stays the concurrency bound just as with HTTP/1.1.
+            setMaxConcurrentStreams(maxThreads);
+            setMaxConcurrentStreamExecution(maxThreads);
+        }
+
+        @Override
+        public boolean accept(org.apache.coyote.Request request) {
+            // To upgrade a request, Tomcat buffers its body in memory up to the connector's maxSavePostSize (4 KB)
+            // and answers 413 above it. Requests with a body are served over HTTP/1.1 instead; clients such as the
+            // default java.net.http.HttpClient offer the upgrade on the first request of every connection.
+            if (request.getContentLengthLong() > 0 || request.getHeader("transfer-encoding") != null) {
+                return false;
+            }
+            return super.accept(request);
+        }
     }
 
     private String decideTempDirLocation(){

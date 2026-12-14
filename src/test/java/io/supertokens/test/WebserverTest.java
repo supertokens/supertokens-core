@@ -198,6 +198,164 @@ public class WebserverTest extends Mockito {
         }
     }
 
+    // A default java.net.http.HttpClient offers the h2c upgrade on the first request of every connection, POSTs
+    // included. Tomcat would buffer the body of an upgraded request up to maxSavePostSize (4 KB) and answer 413
+    // above it, so requests with a body must be served over HTTP/1.1 instead.
+    @Test
+    public void testLargePostWithH2cUpgradeOfferIsServed() throws Exception {
+        TestingProcess process = TestingProcessManager.startIsolatedProcess(new String[]{"../"});
+        try {
+            assertNotNull(process.checkOrWaitForEvent(PROCESS_STATE.STARTED));
+            int port = Config.getBaseConfig(process.getProcess()).getPort(process.getProcess());
+            Webserver.getInstance(process.getProcess()).addAPI(new WebserverAPI(process.getProcess(), "") {
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                public String getPath() {
+                    return "/test-h2c-body";
+                }
+
+                @Override
+                protected boolean checkAPIKey(HttpServletRequest req) {
+                    return false;
+                }
+
+                @Override
+                protected boolean versionNeeded(HttpServletRequest req) {
+                    return false;
+                }
+
+                @Override
+                protected void doPost(HttpServletRequest req, HttpServletResponse resp)
+                        throws IOException, ServletException {
+                    sendTextResponse(200, "read " + req.getInputStream().readAllBytes().length, resp);
+                }
+            });
+
+            for (HttpClient.Version protocol : HttpClient.Version.values()) {
+                // A fresh client per request, so each request is the first one on a new connection.
+                try (HttpClient client = HttpClient.newBuilder().version(protocol).build()) {
+                    String body = "x".repeat(8000);
+                    var request = java.net.http.HttpRequest
+                            .newBuilder(URI.create("http://localhost:" + port + "/test-h2c-body"))
+                            .timeout(Duration.ofSeconds(10))
+                            .POST(java.net.http.HttpRequest.BodyPublishers.ofString(body))
+                            .build();
+                    var response = client.send(request, HttpResponse.BodyHandlers.ofString());
+                    assertEquals("8 KB POST over " + protocol, 200, response.statusCode());
+                    assertEquals("read 8000", response.body().trim());
+                }
+            }
+        } finally {
+            process.kill();
+            assertNotNull(process.checkOrWaitForEvent(PROCESS_STATE.STOPPED));
+        }
+    }
+
+    // Tomcat's Http2Protocol executes only 20 streams per connection by default and queues the rest inside the
+    // connection, however large the pool is. Every stream a connection may open must be able to get a pool thread.
+    @Test
+    public void testHttp2ConnectionUsesWholeServerPool() throws Exception {
+        int poolSize = 30;
+        int concurrentRequests = 25; // above Tomcat's default of 20 executing streams per connection
+        Utils.setValueInConfig("max_server_pool_size", poolSize + "");
+        TestingProcess process = TestingProcessManager.startIsolatedProcess(new String[]{"../"});
+        try {
+            assertNotNull(process.checkOrWaitForEvent(PROCESS_STATE.STARTED));
+            int port = Config.getBaseConfig(process.getProcess()).getPort(process.getProcess());
+
+            CountDownLatch allInHandler = new CountDownLatch(concurrentRequests);
+            Webserver.getInstance(process.getProcess()).addAPI(new WebserverAPI(process.getProcess(), "") {
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                public String getPath() {
+                    return "/test-h2-pool";
+                }
+
+                @Override
+                protected boolean checkAPIKey(HttpServletRequest req) {
+                    return false;
+                }
+
+                @Override
+                protected boolean versionNeeded(HttpServletRequest req) {
+                    return false;
+                }
+
+                @Override
+                protected void doGet(HttpServletRequest req, HttpServletResponse resp)
+                        throws IOException, ServletException {
+                    allInHandler.countDown();
+                    try {
+                        if (!allInHandler.await(5, TimeUnit.SECONDS)) {
+                            sendTextResponse(500, "requests did not all run at once", resp);
+                            return;
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        sendTextResponse(500, "interrupted", resp);
+                        return;
+                    }
+                    sendTextResponse(200, "" + req.getRemotePort(), resp);
+                }
+            });
+
+            try (HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_2).build()) {
+                var warmupReq = java.net.http.HttpRequest
+                        .newBuilder(URI.create("http://localhost:" + port + "/apiversion"))
+                        .timeout(Duration.ofSeconds(5))
+                        .build();
+                assertEquals(HttpClient.Version.HTTP_2,
+                        client.send(warmupReq, HttpResponse.BodyHandlers.ofString()).version());
+
+                List<CompletableFuture<HttpResponse<String>>> futures = new ArrayList<>();
+                for (int i = 0; i < concurrentRequests; i++) {
+                    var req = java.net.http.HttpRequest
+                            .newBuilder(URI.create("http://localhost:" + port + "/test-h2-pool?i=" + i))
+                            .timeout(Duration.ofSeconds(10))
+                            .build();
+                    futures.add(client.sendAsync(req, HttpResponse.BodyHandlers.ofString()));
+                }
+                String remotePort = null;
+                for (CompletableFuture<HttpResponse<String>> future : futures) {
+                    HttpResponse<String> response = future.get(15, TimeUnit.SECONDS);
+                    assertEquals(HttpClient.Version.HTTP_2, response.version());
+                    assertEquals(response.body(), 200, response.statusCode());
+                    if (remotePort == null) {
+                        remotePort = response.body();
+                    }
+                    assertEquals("all requests must share one TCP connection", remotePort, response.body());
+                }
+            }
+        } finally {
+            process.kill();
+            assertNotNull(process.checkOrWaitForEvent(PROCESS_STATE.STOPPED));
+        }
+    }
+
+    @Test
+    public void testHttp2OnAdminPort() throws Exception {
+        int adminPort = TestingProcessManager.getFreePort();
+        Utils.setValueInConfig("admin_port", adminPort + "");
+        TestingProcess process = TestingProcessManager.startIsolatedProcess(new String[]{"../"});
+        try {
+            assertNotNull(process.checkOrWaitForEvent(PROCESS_STATE.STARTED));
+            URI uri = URI.create("http://localhost:" + adminPort + "/hello");
+            for (HttpClient.Version protocol : HttpClient.Version.values()) {
+                try (HttpClient client = HttpClient.newBuilder().version(protocol).build()) {
+                    var request = java.net.http.HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(5)).build();
+                    var response = client.send(request, HttpResponse.BodyHandlers.ofString());
+                    assertEquals(protocol, response.version());
+                    assertEquals(200, response.statusCode());
+                }
+            }
+        } finally {
+            process.kill();
+            assertNotNull(process.checkOrWaitForEvent(PROCESS_STATE.STOPPED));
+        }
+    }
+
     // Initialise two routes with the same path, different RID and query each and check that routing is happening
     // * properly (for all HTTP methods).
     @Test

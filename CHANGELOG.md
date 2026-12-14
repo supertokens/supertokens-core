@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Core accepts cleartext HTTP/2 (h2c) next to HTTP/1.1 on the same port, on the main port and on `admin_port`: both
+  prior-knowledge HTTP/2 (what Envoy/Istio send) and the HTTP/1.1 `Upgrade: h2c` handshake. Requests with a body are
+  not upgraded and are answered over HTTP/1.1. One HTTP/2 connection runs up to `max_server_pool_size`
+  (`admin_max_server_pool_size` on the admin port) requests at once and advertises that as its stream limit.
+  Existing SDKs need no changes. Upgrade all Core replicas before configuring clients or Istio to require h2c.
+
 ## [12.5.2]
 
 - Non-rotating OAuth refreshes (`POST /recipe/oauth/token`) of one token: identical requests in flight at the same
@@ -19,8 +27,6 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   overwritten, and the pass starts from the stored progress, or from an hour back when there is none.
 - Per-database cronjobs pick their representative tenant predictably: the public app's public tenant when the
   database has it, otherwise the public tenant of the first app by name. Before, it depended on hash order.
-- Core accepts cleartext HTTP/2 (h2c) and HTTP/1.1 on the same port. Existing SDKs need no changes. Upgrade all Core
-  replicas before configuring clients or Istio to require h2c.
 
 ## [12.5.1]
 
