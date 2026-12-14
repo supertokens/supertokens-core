@@ -42,14 +42,19 @@ import org.junit.Test;
 import org.junit.rules.TestRule;
 import org.mockito.Mockito;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.net.ConnectException;
 import java.net.InetAddress;
+import java.net.Socket;
+import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -57,6 +62,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.*;
@@ -353,6 +359,155 @@ public class WebserverTest extends Mockito {
         } finally {
             process.kill();
             assertNotNull(process.checkOrWaitForEvent(PROCESS_STATE.STOPPED));
+        }
+    }
+
+    // Over HTTP/2 a request starts running on a pool thread as soon as its headers arrive, and its body is read off
+    // the connection by a separate task. As many requests as the pool has threads, all waiting for a body that
+    // trails their headers (as a proxy streaming a client's body sends it), must still be served promptly.
+    @Test
+    public void testHttp2RequestsWaitingForBodiesDoNotStallServer() throws Exception {
+        TestingProcess process = TestingProcessManager.startIsolatedProcess(new String[]{"../"});
+        try {
+            assertNotNull(process.checkOrWaitForEvent(PROCESS_STATE.STARTED));
+            int port = Config.getBaseConfig(process.getProcess()).getPort(process.getProcess());
+            int poolSize = Config.getBaseConfig(process.getProcess()).getMaxThreadPoolSize();
+            Webserver.getInstance(process.getProcess()).addAPI(new WebserverAPI(process.getProcess(), "") {
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                public String getPath() {
+                    return "/test-h2-trailing-body";
+                }
+
+                @Override
+                protected boolean checkAPIKey(HttpServletRequest req) {
+                    return false;
+                }
+
+                @Override
+                protected boolean versionNeeded(HttpServletRequest req) {
+                    return false;
+                }
+
+                @Override
+                protected void doPost(HttpServletRequest req, HttpServletResponse resp)
+                        throws IOException, ServletException {
+                    sendTextResponse(200, "read " + req.getInputStream().readAllBytes().length, resp);
+                }
+            });
+
+            try (HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_2).build()) {
+                var warmupReq = java.net.http.HttpRequest
+                        .newBuilder(URI.create("http://localhost:" + port + "/apiversion"))
+                        .timeout(Duration.ofSeconds(5))
+                        .build();
+                assertEquals(HttpClient.Version.HTTP_2,
+                        client.send(warmupReq, HttpResponse.BodyHandlers.ofString()).version());
+
+                long start = System.currentTimeMillis();
+                List<CompletableFuture<HttpResponse<String>>> futures = new ArrayList<>();
+                for (int i = 0; i < poolSize; i++) {
+                    var req = java.net.http.HttpRequest
+                            .newBuilder(URI.create("http://localhost:" + port + "/test-h2-trailing-body"))
+                            .timeout(Duration.ofSeconds(40))
+                            .POST(bodyAfterDelay("{\"i\":" + i + "}", 300))
+                            .build();
+                    futures.add(client.sendAsync(req, HttpResponse.BodyHandlers.ofString()));
+                }
+                for (CompletableFuture<HttpResponse<String>> future : futures) {
+                    HttpResponse<String> response = future.get(45, TimeUnit.SECONDS);
+                    assertEquals(HttpClient.Version.HTTP_2, response.version());
+                    assertEquals(response.body(), 200, response.statusCode());
+                    assertTrue(response.body(), response.body().startsWith("read "));
+                }
+                long elapsed = System.currentTimeMillis() - start;
+                assertTrue(poolSize + " HTTP/2 POSTs whose bodies trail their headers took " + elapsed + " ms",
+                        elapsed < 5000);
+            }
+        } finally {
+            process.kill();
+            assertNotNull(process.checkOrWaitForEvent(PROCESS_STATE.STOPPED));
+        }
+    }
+
+    // A body that the client sends some time after the request headers.
+    private static java.net.http.HttpRequest.BodyPublisher bodyAfterDelay(String body, long delayMs) {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        return new java.net.http.HttpRequest.BodyPublisher() {
+            @Override
+            public long contentLength() {
+                return bytes.length;
+            }
+
+            @Override
+            public void subscribe(Flow.Subscriber<? super ByteBuffer> subscriber) {
+                subscriber.onSubscribe(new Flow.Subscription() {
+                    private boolean sent = false;
+
+                    @Override
+                    public synchronized void request(long n) {
+                        if (sent) {
+                            return;
+                        }
+                        sent = true;
+                        CompletableFuture.delayedExecutor(delayMs, TimeUnit.MILLISECONDS).execute(() -> {
+                            subscriber.onNext(ByteBuffer.wrap(bytes));
+                            subscriber.onComplete();
+                        });
+                    }
+
+                    @Override
+                    public void cancel() {
+                    }
+                });
+            }
+        };
+    }
+
+    // A malformed request that offers the h2c upgrade must get the same 400 as without the offer, not a dropped
+    // connection.
+    @Test
+    public void testDuplicateContentLengthWithH2cUpgradeOfferGets400() throws Exception {
+        TestingProcess process = TestingProcessManager.startIsolatedProcess(new String[]{"../"});
+        try {
+            assertNotNull(process.checkOrWaitForEvent(PROCESS_STATE.STARTED));
+            int port = Config.getBaseConfig(process.getProcess()).getPort(process.getProcess());
+            String plain = rawStatusLine(port, "POST /hello HTTP/1.1\r\nHost: localhost\r\n"
+                    + "Content-Length: 2\r\nContent-Length: 2\r\n\r\nab");
+            String withUpgradeOffer = rawStatusLine(port, "POST /hello HTTP/1.1\r\nHost: localhost\r\n"
+                    + "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n"
+                    + "HTTP2-Settings: AAMAAABkAARAAAAAAAIAAAAA\r\n"
+                    + "Content-Length: 2\r\nContent-Length: 2\r\n\r\nab");
+            assertTrue(plain, plain.startsWith("HTTP/1.1 400"));
+            assertTrue("with the h2c upgrade offer: [" + withUpgradeOffer + "]",
+                    withUpgradeOffer.startsWith("HTTP/1.1 400"));
+        } finally {
+            process.kill();
+            assertNotNull(process.checkOrWaitForEvent(PROCESS_STATE.STOPPED));
+        }
+    }
+
+    // Sends a raw request and returns the first line of the response, or "" if the connection closes without one.
+    private static String rawStatusLine(int port, String request) throws IOException {
+        try (Socket socket = new Socket("localhost", port)) {
+            socket.setSoTimeout(5000);
+            socket.getOutputStream().write(request.getBytes(StandardCharsets.ISO_8859_1));
+            socket.getOutputStream().flush();
+            ByteArrayOutputStream received = new ByteArrayOutputStream();
+            byte[] buffer = new byte[4096];
+            try {
+                int n;
+                while (!received.toString(StandardCharsets.ISO_8859_1).contains("\r\n")
+                        && (n = socket.getInputStream().read(buffer)) > 0) {
+                    received.write(buffer, 0, n);
+                }
+            } catch (SocketTimeoutException | SocketException e) {
+                // the connection was closed or reset without a response
+            }
+            String response = received.toString(StandardCharsets.ISO_8859_1);
+            int end = response.indexOf("\r\n");
+            return end < 0 ? response : response.substring(0, end);
         }
     }
 

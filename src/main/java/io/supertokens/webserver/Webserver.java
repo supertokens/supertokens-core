@@ -18,6 +18,9 @@ package io.supertokens.webserver;
 
 import java.io.File;
 import java.util.UUID;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Handler;
 import java.util.logging.Logger;
 
@@ -27,8 +30,13 @@ import org.apache.catalina.connector.Connector;
 import org.apache.catalina.core.StandardContext;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.valves.ErrorReportValve;
+import org.apache.coyote.http11.Http11NioProtocol;
 import org.apache.coyote.http2.Http2Protocol;
 import org.apache.tomcat.util.http.fileupload.FileUtils;
+import org.apache.tomcat.util.net.NioEndpoint;
+import org.apache.tomcat.util.threads.TaskQueue;
+import org.apache.tomcat.util.threads.TaskThreadFactory;
+import org.apache.tomcat.util.threads.ThreadPoolExecutor;
 import org.jetbrains.annotations.TestOnly;
 
 import io.supertokens.Main;
@@ -252,7 +260,7 @@ public class Webserver extends ResourceDistributor.SingletonResource {
         tomcat.setBaseDir(tempDirLocation);
 
         // set thread pool size and port
-        Connector connector = new Connector();
+        Connector connector = new Connector(new Http11NioProtocol(new H2cEndpoint()));
         connector.setProperty("maxThreads", Config.getBaseConfig(main).getMaxThreadPoolSize() + "");
         connector.setPort(Config.getBaseConfig(main).getPort(main));
         connector.setProperty("address", Config.getBaseConfig(main).getHost(main));
@@ -267,7 +275,7 @@ public class Webserver extends ResourceDistributor.SingletonResource {
         // admin port is unset the server runs a single connector exactly as before.
         CoreConfig baseConfig = Config.getBaseConfig(main);
         if (baseConfig.isAdminConnectorEnabled()) {
-            Connector adminConnector = new Connector();
+            Connector adminConnector = new Connector(new Http11NioProtocol(new H2cEndpoint()));
             adminConnector.setProperty("maxThreads", baseConfig.getAdminMaxThreadPoolSize() + "");
             adminConnector.setPort(baseConfig.getAdminPort());
             adminConnector.setProperty("address", baseConfig.getHost(main));
@@ -321,8 +329,8 @@ public class Webserver extends ResourceDistributor.SingletonResource {
     private static class H2cProtocol extends Http2Protocol {
         H2cProtocol(int maxThreads) {
             // Tomcat's defaults execute 20 streams per connection and queue the rest inside the connection, however
-            // many pool threads are free. Let a connection use the whole pool, and advertise no more streams than
-            // that, so the pool stays the concurrency bound just as with HTTP/1.1.
+            // many pool threads are free. Let a connection use the whole stream pool (see H2cEndpoint), which has as
+            // many threads as the connector's pool, and advertise no more streams than that.
             setMaxConcurrentStreams(maxThreads);
             setMaxConcurrentStreamExecution(maxThreads);
         }
@@ -332,10 +340,83 @@ public class Webserver extends ResourceDistributor.SingletonResource {
             // To upgrade a request, Tomcat buffers its body in memory up to the connector's maxSavePostSize (4 KB)
             // and answers 413 above it. Requests with a body are served over HTTP/1.1 instead; clients such as the
             // default java.net.http.HttpClient offer the upgrade on the first request of every connection.
-            if (request.getContentLengthLong() > 0 || request.getHeader("transfer-encoding") != null) {
+            if (request.getHeader("transfer-encoding") != null) {
+                return false;
+            }
+            try {
+                if (request.getContentLengthLong() > 0) {
+                    return false;
+                }
+            } catch (IllegalArgumentException e) {
+                // A repeated or non-numeric Content-Length. Tomcat calls accept() before it validates the headers,
+                // so leave the request to HTTP/1.1, which answers 400.
                 return false;
             }
             return super.accept(request);
+        }
+    }
+
+    // A connector endpoint that runs HTTP/2 streams on a pool of their own. Tomcat hands each HTTP/2 stream to the
+    // connector's executor as soon as its headers arrive, and reads the connection's later frames, request bodies
+    // included, with another task on that same executor. If every pool thread holds a stream waiting for its body,
+    // the read that would deliver the bodies never runs, and the streams fail after Tomcat's stream read timeout
+    // (20 s), with HTTP/1.1 requests stuck behind them. On their own pool, as large as the connector's, streams can
+    // no longer take the threads that HTTP/1.1 requests and HTTP/2 connection reads run on. HTTP/1.1 and HTTP/2
+    // requests together can so run on up to twice the configured pool size.
+    private static class H2cEndpoint extends NioEndpoint {
+        // Tomcat's (package-private) task class for running an HTTP/2 stream.
+        private static final String STREAM_TASK_CLASS = "org.apache.coyote.http2.StreamRunnable";
+
+        private final Executor routingExecutor = this::execute;
+        private volatile ThreadPoolExecutor streamExecutor = null;
+
+        @Override
+        public void createExecutor() {
+            super.createExecutor();
+            // Same settings as the connector's own pool, except that its threads are only started when needed, so a
+            // server without HTTP/2 clients keeps no extra idle threads.
+            TaskQueue queue = new TaskQueue(getMaxQueueSize());
+            streamExecutor = new ThreadPoolExecutor(0, getMaxThreads(), getThreadsMaxIdleTime(),
+                    TimeUnit.MILLISECONDS, queue, new TaskThreadFactory(getName() + "-h2-exec-", getDaemon(),
+                    getThreadPriority()));
+            queue.setParent(streamExecutor);
+        }
+
+        @Override
+        public void shutdownExecutor() {
+            super.shutdownExecutor();
+            ThreadPoolExecutor streams = streamExecutor;
+            if (streams != null) {
+                streamExecutor = null;
+                streams.shutdownNow();
+                long timeout = getExecutorTerminationTimeoutMillis();
+                if (timeout > 0) {
+                    try {
+                        streams.awaitTermination(timeout, TimeUnit.MILLISECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                ((TaskQueue) streams.getQueue()).setParent(null);
+            }
+        }
+
+        @Override
+        public Executor getExecutor() {
+            return super.getExecutor() == null ? null : routingExecutor;
+        }
+
+        private void execute(Runnable task) {
+            ThreadPoolExecutor streams = streamExecutor;
+            if (streams != null && STREAM_TASK_CLASS.equals(task.getClass().getName())) {
+                streams.execute(task);
+                return;
+            }
+            Executor connectorExecutor = super.getExecutor();
+            if (connectorExecutor == null) {
+                throw new RejectedExecutionException();
+            }
+            connectorExecutor.execute(task);
         }
     }
 
