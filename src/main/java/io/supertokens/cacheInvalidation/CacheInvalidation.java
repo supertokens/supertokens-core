@@ -17,6 +17,7 @@
 package io.supertokens.cacheInvalidation;
 
 import io.supertokens.Main;
+import io.supertokens.ProcessState;
 import io.supertokens.ResourceDistributor;
 import io.supertokens.config.Config;
 import io.supertokens.featureflag.EEFeatureFlagInterface;
@@ -234,6 +235,7 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
         @Override
         public void onConnected() {
             // anything committed before we listened may have been missed: reload what this database holds
+            ProcessState.getInstance(main).addState(ProcessState.PROCESS_STATE.CACHE_INVALIDATION_LISTENING, null);
             boolean isBase = userPoolId.equals(StorageLayer.getBaseStorage(main).getUserPoolId());
             schedule(() -> {
                 featureFlagUserPoolsPending.add(userPoolId);
@@ -309,6 +311,7 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
             for (AppIdentifier app : apps) {
                 reloadFeatureFlag(app);
             }
+            ProcessState.getInstance(main).addState(ProcessState.PROCESS_STATE.CACHE_INVALIDATION_APPLIED, null);
         } catch (Exception e) {
             Logging.error(main, TenantIdentifier.BASE_TENANT,
                     "Applying cache invalidation messages failed; the periodic refresh will pick the changes up: "
