@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Core accepts cleartext HTTP/2 (h2c) next to HTTP/1.1 on the same port, on the main port and on `admin_port`: both
+  prior-knowledge HTTP/2 (what Envoy/Istio send) and the HTTP/1.1 `Upgrade: h2c` handshake. Requests with a body are
+  not upgraded and are answered over HTTP/1.1. HTTP/2 requests run on a thread pool of their own, as large as
+  `max_server_pool_size` (`admin_max_server_pool_size` on the admin port), so with both protocols in use up to twice
+  that many requests run at once. `concurrency_cap_reserved_pool_percent` applies to each pool on its own: a request
+  over its connection URI domain's `max_concurrent_requests_per_cud` (counted over both protocols) gets 429 only while
+  the pool it runs on is saturated. One HTTP/2 connection advertises the pool size as its stream limit.
+  Existing SDKs need no changes. Upgrade all Core replicas before configuring clients or Istio to require h2c.
+
 ## [12.5.2]
 
 - Non-rotating OAuth refreshes (`POST /recipe/oauth/token`) of one token: identical requests in flight at the same

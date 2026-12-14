@@ -29,9 +29,12 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Bounds how many request threads a single connection URI domain (CUD) may hold at once, enforced only while the
- * shared Tomcat pool is saturated. There is one instance per CUD (keyed by the CUD's base tenant so all its
- * apps/tenants share a single in-flight counter) and one process-wide counter of all requests in flight on this
- * core, both tied to the {@link Main} instance via the {@link ResourceDistributor} so they die with it.
+ * shared Tomcat pool the request runs on is saturated. There is one instance per CUD (keyed by the CUD's base tenant
+ * so all its apps/tenants share a single in-flight counter) and one process-wide counter per request pool of all
+ * requests in flight on it on this core, all tied to the {@link Main} instance via the {@link ResourceDistributor}
+ * so they die with it. The pools are the main connector's own, which runs HTTP/1.1 requests, and the one HTTP/2
+ * streams run on (see {@link Webserver#isOnHttp2StreamPool()}); each is as large as max_server_pool_size, so each
+ * is compared with the saturation threshold on its own.
  *
  * <p>The cap and the saturation threshold are passed in per request (read from the live config), so a config
  * reload applies to the next request with no state migration; a {@code Semaphore} sized at construction could not
@@ -41,6 +44,7 @@ public class ConcurrencyLimiter extends ResourceDistributor.SingletonResource {
 
     private static final String RESOURCE_KEY = "io.supertokens.webserver.ConcurrencyLimiter";
     private static final String GLOBAL_RESOURCE_KEY = "io.supertokens.webserver.ConcurrencyLimiter.global";
+    private static final String GLOBAL_HTTP2_RESOURCE_KEY = "io.supertokens.webserver.ConcurrencyLimiter.global.http2";
 
     // a saturated CUD is rejected on every request; log the WARN at most once per this window so it cannot flood
     private static final long WARN_INTERVAL_MILLIS = 60 * 1000;
@@ -51,25 +55,29 @@ public class ConcurrencyLimiter extends ResourceDistributor.SingletonResource {
     // last time (epoch millis) this CUD's rejection WARN was logged; rate-limits the WARN to one per window
     private volatile long lastWarnAtMillis = 0;
 
-    // all requests currently in flight on this core; shared by every CUD's limiter of this Main
+    // all requests currently in flight on this core's connector pool and on its HTTP/2 stream pool; shared by every
+    // CUD's limiter of this Main
     private final AtomicInteger globalInFlight;
+    private final AtomicInteger globalHttp2InFlight;
 
-    private ConcurrencyLimiter(AtomicInteger globalInFlight) {
+    private ConcurrencyLimiter(AtomicInteger globalInFlight, AtomicInteger globalHttp2InFlight) {
         this.globalInFlight = globalInFlight;
+        this.globalHttp2InFlight = globalHttp2InFlight;
     }
 
-    // process-wide in-flight counter holder, one per Main, keyed at the base tenant
+    // process-wide in-flight counter holder, one per Main and pool, keyed at the base tenant
     private static class GlobalCounter extends ResourceDistributor.SingletonResource {
         private final AtomicInteger count = new AtomicInteger();
     }
 
-    private static AtomicInteger getGlobalCounter(Main main) {
+    private static AtomicInteger getGlobalCounter(Main main, boolean onHttp2StreamPool) {
         TenantIdentifier baseTenant = new TenantIdentifier(null, null, null);
+        String key = onHttp2StreamPool ? GLOBAL_HTTP2_RESOURCE_KEY : GLOBAL_RESOURCE_KEY;
         try {
-            return ((GlobalCounter) main.getResourceDistributor().getResource(baseTenant, GLOBAL_RESOURCE_KEY)).count;
+            return ((GlobalCounter) main.getResourceDistributor().getResource(baseTenant, key)).count;
         } catch (TenantOrAppNotFoundException e) {
             return ((GlobalCounter) main.getResourceDistributor()
-                    .setResource(baseTenant, GLOBAL_RESOURCE_KEY, new GlobalCounter())).count;
+                    .setResource(baseTenant, key, new GlobalCounter())).count;
         }
     }
 
@@ -88,48 +96,51 @@ public class ConcurrencyLimiter extends ResourceDistributor.SingletonResource {
                 throw e;
             }
             return (ConcurrencyLimiter) main.getResourceDistributor()
-                    .setResource(cud, RESOURCE_KEY, new ConcurrencyLimiter(getGlobalCounter(main)));
+                    .setResource(cud, RESOURCE_KEY,
+                            new ConcurrencyLimiter(getGlobalCounter(main, false), getGlobalCounter(main, true)));
         }
     }
 
     /**
-     * Increments both the per-CUD and the process-wide in-flight counters, then decides whether this request may
-     * proceed. The counters are bumped first so the check is made against a state that already includes this
-     * request; a rejected request rolls both back so it never leaves a stale increment. The caller MUST call
-     * {@link #release()} in a finally when (and only when) this returns true.
+     * Increments both the per-CUD and the process-wide in-flight counter of the request's pool, then decides whether
+     * this request may proceed. The counters are bumped first so the check is made against a state that already
+     * includes this request; a rejected request rolls both back so it never leaves a stale increment. The caller
+     * MUST call {@link #release(boolean)} with the same pool in a finally when (and only when) this returns true.
      *
      * @param limit               this CUD's {@code max_concurrent_requests_per_cud} (0 = unlimited)
-     * @param saturationThreshold process-wide in-flight count above which caps are enforced
+     * @param saturationThreshold in-flight count on the request's pool above which caps are enforced
+     * @param onHttp2StreamPool   whether the request runs on the HTTP/2 stream pool
      * @return true if the request may proceed, false to reject with 429
      */
-    public boolean tryAcquire(int limit, int saturationThreshold) {
-        int global = globalInFlight.incrementAndGet();
+    public boolean tryAcquire(int limit, int saturationThreshold, boolean onHttp2StreamPool) {
+        AtomicInteger poolInFlight = onHttp2StreamPool ? globalHttp2InFlight : globalInFlight;
+        int global = poolInFlight.incrementAndGet();
         int mine = inFlight.incrementAndGet();
         if (limit > 0 && mine > limit && global > saturationThreshold) {
             inFlight.decrementAndGet();
-            globalInFlight.decrementAndGet();
+            poolInFlight.decrementAndGet();
             return false;
         }
         return true;
     }
 
-    public void release() {
+    public void release(boolean onHttp2StreamPool) {
         inFlight.decrementAndGet();
-        globalInFlight.decrementAndGet();
+        (onHttp2StreamPool ? globalHttp2InFlight : globalInFlight).decrementAndGet();
     }
 
     /**
-     * Counts a request toward the process-wide in-flight total only: it adds to the saturation that gates every
-     * CUD's cap, but is charged to no CUD's quota and is never rejected. Used for requests that have not proved
-     * they belong to the CUD named by their Host header (see {@code WebserverAPI.serviceRequest}). The caller MUST
-     * call {@link #releaseGlobalOnly} in a finally.
+     * Counts a request toward the process-wide in-flight total of its pool only: it adds to the saturation that
+     * gates every CUD's cap, but is charged to no CUD's quota and is never rejected. Used for requests that have not
+     * proved they belong to the CUD named by their Host header (see {@code WebserverAPI.serviceRequest}). The caller
+     * MUST call {@link #releaseGlobalOnly} with the same pool in a finally.
      */
-    public static void acquireGlobalOnly(Main main) {
-        getGlobalCounter(main).incrementAndGet();
+    public static void acquireGlobalOnly(Main main, boolean onHttp2StreamPool) {
+        getGlobalCounter(main, onHttp2StreamPool).incrementAndGet();
     }
 
-    public static void releaseGlobalOnly(Main main) {
-        getGlobalCounter(main).decrementAndGet();
+    public static void releaseGlobalOnly(Main main, boolean onHttp2StreamPool) {
+        getGlobalCounter(main, onHttp2StreamPool).decrementAndGet();
     }
 
     public int inFlight() {
@@ -197,6 +208,6 @@ public class ConcurrencyLimiter extends ResourceDistributor.SingletonResource {
 
     @TestOnly
     public static int getGlobalInFlightForTesting(Main main) {
-        return getGlobalCounter(main).get();
+        return getGlobalCounter(main, false).get() + getGlobalCounter(main, true).get();
     }
 }

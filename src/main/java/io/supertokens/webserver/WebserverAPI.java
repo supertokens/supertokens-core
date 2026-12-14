@@ -624,6 +624,8 @@ public abstract class WebserverAPI extends HttpServlet {
         ConcurrencyLimiter limiter = null;
         boolean acquired = false;
         boolean acquiredGlobalOnly = false;
+        // HTTP/2 streams run on a pool of their own, whose saturation is counted separately
+        boolean onHttp2StreamPool = Webserver.isOnHttp2StreamPool();
         try {
             tenantIdentifier = getTenantIdentifierWithoutVerifying(req);
 
@@ -651,7 +653,7 @@ public abstract class WebserverAPI extends HttpServlet {
             // pool, so they neither count toward the main pool's saturation nor get capped.
             if (!isOnAdminConnector(req)) {
                 if (!authenticatedForAnExistingApp) {
-                    ConcurrencyLimiter.acquireGlobalOnly(main);
+                    ConcurrencyLimiter.acquireGlobalOnly(main, onHttp2StreamPool);
                     acquiredGlobalOnly = true;
                 } else {
                     try {
@@ -660,7 +662,7 @@ public abstract class WebserverAPI extends HttpServlet {
                         int limit = Config.getConfig(cudBaseTenant, main).getMaxConcurrentRequestsPerCud();
                         int saturationThreshold = Config.getBaseConfig(main).getConcurrencyCapSaturationThreshold();
                         limiter = ConcurrencyLimiter.getInstance(main, tenantIdentifier);
-                        if (!limiter.tryAcquire(limit, saturationThreshold)) {
+                        if (!limiter.tryAcquire(limit, saturationThreshold, onHttp2StreamPool)) {
                             // counters were already rolled back by tryAcquire; nothing to release. onRejected
                             // records the rejection for observability (RequestStats counter, ProcessState, one
                             // rate-limited WARN).
@@ -672,7 +674,7 @@ public abstract class WebserverAPI extends HttpServlet {
                         acquired = true;
                     } catch (TenantOrAppNotFoundException e) {
                         // the CUD was removed since the key check (no base tenant): count it toward saturation only
-                        ConcurrencyLimiter.acquireGlobalOnly(main);
+                        ConcurrencyLimiter.acquireGlobalOnly(main, onHttp2StreamPool);
                         acquiredGlobalOnly = true;
                     }
                 }
@@ -741,10 +743,10 @@ public abstract class WebserverAPI extends HttpServlet {
         } finally {
             // release on every exit path (incl. QuitProgramException and the 500 fallback) if we acquired
             if (acquired) {
-                limiter.release();
+                limiter.release(onHttp2StreamPool);
             }
             if (acquiredGlobalOnly) {
-                ConcurrencyLimiter.releaseGlobalOnly(main);
+                ConcurrencyLimiter.releaseGlobalOnly(main, onHttp2StreamPool);
             }
             if (tenantIdentifier != null) {
                 // Process-global, per-status-class counts (across all apps). Counted here, in the finally, so the
