@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- OpenTelemetry (with `otel_collector_connection_uri` set): the core now also exports metrics to the collector, every
+  `OTEL_METRIC_EXPORT_INTERVAL` milliseconds (default `60000`): `db.client.operation.duration`,
+  `supertokens.db.transaction.duration`, `supertokens.db.transaction.retries` and, when no `--javaagent` is attached,
+  the connection pool metrics `db.client.connection.count`, `db.client.connection.pending_requests`,
+  `db.client.connection.max`, `db.client.connection.idle.min`, `db.client.connection.wait_time`,
+  `db.client.connection.use_time`, `db.client.connection.create_time` and `db.client.connection.timeouts`. A collector
+  without a metrics pipeline will reject these exports; set `OTEL_METRICS_EXPORTER=none` to turn the metrics export
+  off.
+- OpenTelemetry: spans are exported in batches instead of one by one, and without `--javaagent` the built-in SDK is
+  registered as the global OpenTelemetry instance, so method spans are exported too.
+- OpenTelemetry: storages receive the core's telemetry before they are initialised, so a database plugin can export
+  query and transaction spans. Like method spans, these record only the SQL state and the exception type of a failed
+  query, not the driver's message. Needs a plugin interface version with the OpenTelemetry database hooks
+  (supertokens-plugin-interface#246) and a database plugin that uses them.
+
 ## [12.5.2]
 
 - Non-rotating OAuth refreshes (`POST /recipe/oauth/token`) of one token: identical requests in flight at the same

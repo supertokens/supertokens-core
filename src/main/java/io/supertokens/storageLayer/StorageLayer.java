@@ -180,6 +180,12 @@ public class StorageLayer extends ResourceDistributor.SingletonResource {
 
         this.storage = getNewStorageInstance(main, configJson, tenantIdentifier, false);
 
+        // Hand the telemetry provider to the storage BEFORE its initStorage() runs (for the
+        // base storage that happens later in Main.init), so instrumented pools/spans exist
+        // from the very first query. TelemetryProvider.initialize has already run by this
+        // point (Main.init does it before initPrimary).
+        this.storage.setOtelProvider(TelemetryProvider.getInstance(main));
+
         if (this.storage instanceof Start) {
             Logging.info(main, TenantIdentifier.BASE_TENANT, "Using in memory storage.", true);
         }
@@ -1186,6 +1192,9 @@ public class StorageLayer extends ResourceDistributor.SingletonResource {
     private static void initStorage(Main main, Storage storage, List<TenantIdentifier> tenants, String infoLogPath,
                                     String errorLogPath, TelemetryProvider telemetry) {
         try {
+            // Wire the provider before initStorage so the pool's telemetry hooks exist from the moment the
+            // pool is created. May be null when telemetry is disabled (the interface default tolerates null).
+            storage.setOtelProvider(telemetry);
             storage.initStorage(false, tenants);
             storage.initFileLogging(infoLogPath, errorLogPath, telemetry);
         } catch (DbInitException e) {
