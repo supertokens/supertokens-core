@@ -45,6 +45,7 @@ import io.opentelemetry.sdk.OpenTelemetrySdk;
 import io.opentelemetry.sdk.logs.SdkLoggerProvider;
 import io.opentelemetry.sdk.logs.export.BatchLogRecordProcessor;
 import io.opentelemetry.sdk.metrics.SdkMeterProvider;
+import io.opentelemetry.sdk.metrics.SdkMeterProviderBuilder;
 import io.opentelemetry.sdk.metrics.export.PeriodicMetricReader;
 import io.opentelemetry.sdk.resources.Resource;
 import io.opentelemetry.sdk.trace.SdkTracerProvider;
@@ -532,17 +533,23 @@ public class TelemetryProvider extends ResourceDistributor.SingletonResource imp
                                 .build()).build())
                         .build();
 
-        SdkMeterProvider sdkMeterProvider =
-                SdkMeterProvider.builder()
-                        .setResource(resource)
-                        .registerMetricReader(
-                                PeriodicMetricReader.builder(
-                                                OtlpGrpcMetricExporter.builder()
-                                                        .setEndpoint(collectorUri)
-                                                        .build())
-                                        .setInterval(resolveMetricExportIntervalMs(), TimeUnit.MILLISECONDS)
-                                        .build())
-                        .build();
+        // Without a metric reader the meter provider records nothing and exports nothing, so
+        // OTEL_METRICS_EXPORTER=none switches metrics off the same way it does for the OTel
+        // autoconfigured SDK (which this hand-built one does not go through).
+        SdkMeterProviderBuilder meterProviderBuilder = SdkMeterProvider.builder().setResource(resource);
+        if (isMetricsExportDisabled(System.getenv("OTEL_METRICS_EXPORTER"))) {
+            Logging.info(main, TenantIdentifier.BASE_TENANT,
+                    "OpenTelemetry metrics export disabled: OTEL_METRICS_EXPORTER=none.", true);
+        } else {
+            meterProviderBuilder.registerMetricReader(
+                    PeriodicMetricReader.builder(
+                                    OtlpGrpcMetricExporter.builder()
+                                            .setEndpoint(collectorUri)
+                                            .build())
+                            .setInterval(resolveMetricExportIntervalMs(main), TimeUnit.MILLISECONDS)
+                            .build());
+        }
+        SdkMeterProvider sdkMeterProvider = meterProviderBuilder.build();
 
         OpenTelemetrySdk sdk =
                 OpenTelemetrySdk.builder()
@@ -581,22 +588,47 @@ public class TelemetryProvider extends ResourceDistributor.SingletonResource imp
     }
 
     /**
-     * @return the metric export interval in milliseconds, from the {@code OTEL_METRIC_EXPORT_INTERVAL}
-     * env var when it parses to a positive long, else the OTel default of one minute.
+     * @return whether {@code OTEL_METRICS_EXPORTER} (passed in as {@code otelMetricsExporter})
+     * asks for no metric exporter. The built-in SDK only exports metrics over OTLP, so any other
+     * value keeps that exporter.
      */
-    private static long resolveMetricExportIntervalMs() {
+    public static boolean isMetricsExportDisabled(String otelMetricsExporter) {
+        return otelMetricsExporter != null && otelMetricsExporter.trim().equalsIgnoreCase("none");
+    }
+
+    /**
+     * @return the metric export interval in milliseconds, from the {@code OTEL_METRIC_EXPORT_INTERVAL}
+     * env var when it parses to a positive long, else the OTel default of one minute. An interval
+     * that is set but cannot be used is logged as a warning.
+     */
+    private static long resolveMetricExportIntervalMs(Main main) {
         String interval = System.getenv("OTEL_METRIC_EXPORT_INTERVAL");
-        if (interval != null && !interval.isEmpty()) {
-            try {
-                long parsed = Long.parseLong(interval.trim());
-                if (parsed > 0) {
-                    return parsed;
-                }
-            } catch (NumberFormatException ignored) {
-                // fall through to the default below
-            }
+        Long parsed = parseMetricExportIntervalMs(interval);
+        if (parsed != null) {
+            return parsed;
+        }
+        if (interval != null && !interval.trim().isEmpty()) {
+            Logging.warn(main, TenantIdentifier.BASE_TENANT,
+                    "OpenTelemetry: ignoring OTEL_METRIC_EXPORT_INTERVAL=" + interval
+                            + ", it must be a positive number of milliseconds; using 60000.");
         }
         return 60_000L;
+    }
+
+    /**
+     * @return {@code interval} as a positive number of milliseconds, or null when it is unset,
+     * not a number (e.g. {@code 30s}) or not positive.
+     */
+    public static Long parseMetricExportIntervalMs(String interval) {
+        if (interval == null || interval.trim().isEmpty()) {
+            return null;
+        }
+        try {
+            long parsed = Long.parseLong(interval.trim());
+            return parsed > 0 ? parsed : null;
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     /**

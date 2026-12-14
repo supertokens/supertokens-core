@@ -61,6 +61,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Pure unit test for {@link TelemetryProvider}'s OpenTelemetry DB span / metric surface. No
@@ -411,6 +412,27 @@ public class TelemetryProviderOtelTest {
         DbSpan.NOOP.setAttribute("key", 1L);
         DbSpan.NOOP.recordError("40001", new RuntimeException("boom"));
         DbSpan.NOOP.close();
+    }
+
+    @Test
+    public void testMetricsExportEnvVars() {
+        // OTEL_METRICS_EXPORTER=none switches the built-in metric export off, as it does for
+        // the OTel autoconfigured SDK; anything else (or unset) keeps the OTLP exporter.
+        assertTrue(TelemetryProvider.isMetricsExportDisabled("none"));
+        assertTrue(TelemetryProvider.isMetricsExportDisabled(" None "));
+        assertFalse(TelemetryProvider.isMetricsExportDisabled(null));
+        assertFalse(TelemetryProvider.isMetricsExportDisabled(""));
+        assertFalse(TelemetryProvider.isMetricsExportDisabled("otlp"));
+
+        // OTEL_METRIC_EXPORT_INTERVAL is milliseconds; values that cannot be used return null
+        // so the caller can warn and fall back to the default.
+        assertEquals(Long.valueOf(30000L), TelemetryProvider.parseMetricExportIntervalMs("30000"));
+        assertEquals(Long.valueOf(15000L), TelemetryProvider.parseMetricExportIntervalMs(" 15000 "));
+        assertNull(TelemetryProvider.parseMetricExportIntervalMs(null));
+        assertNull(TelemetryProvider.parseMetricExportIntervalMs(""));
+        assertNull(TelemetryProvider.parseMetricExportIntervalMs("30s"));
+        assertNull(TelemetryProvider.parseMetricExportIntervalMs("0"));
+        assertNull(TelemetryProvider.parseMetricExportIntervalMs("-5"));
     }
 
     private static Long singlePointValue(MetricData metric, AttributeKey<String> poolNameKey) {
