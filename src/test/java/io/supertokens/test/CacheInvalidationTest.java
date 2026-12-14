@@ -21,6 +21,7 @@ import io.supertokens.Main;
 import io.supertokens.ProcessState;
 import io.supertokens.cacheInvalidation.CacheInvalidation;
 import io.supertokens.cronjobs.CronTaskTest;
+import io.supertokens.emailpassword.EmailPassword;
 import io.supertokens.cronjobs.syncCoreConfigWithDb.SyncCoreConfigWithDb;
 import io.supertokens.featureflag.EE_FEATURES;
 import io.supertokens.featureflag.FeatureFlag;
@@ -28,9 +29,14 @@ import io.supertokens.featureflag.FeatureFlagTestContent;
 import io.supertokens.multitenancy.Multitenancy;
 import io.supertokens.multitenancy.MultitenancyHelper;
 import io.supertokens.pluginInterface.KeyValueInfo;
+import io.supertokens.pluginInterface.Storage;
+import io.supertokens.pluginInterface.authRecipe.AuthRecipeUserInfo;
 import io.supertokens.pluginInterface.multitenancy.*;
 import io.supertokens.pluginInterface.sqlStorage.SQLStorage;
 import io.supertokens.storageLayer.StorageLayer;
+import io.supertokens.useridmapping.UserIdMapping;
+import io.supertokens.useridmapping.UserIdMappingOptOut;
+import io.supertokens.useridmapping.UserIdType;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.Rule;
@@ -232,6 +238,88 @@ public class CacheInvalidationTest {
             a.kill();
             assertNotNull(a.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
         }
+    }
+
+    @Test
+    public void withoutTheMessageTheOtherCoreKeepsSkippingMappingReadsAfterTheFlagIsTurnedOff() throws Exception {
+        Utils.setValueInConfig("cache_invalidation_notifications_enabled", "false");
+        assertMappingSeenByTheOtherCore(false);
+    }
+
+    @Test
+    public void withTheMessageTheOtherCoreReadsMappingsRightAfterTheFlagIsTurnedOff() throws Exception {
+        assertMappingSeenByTheOtherCore(true);
+    }
+
+    // disable_user_id_mapping lives in the app's core config, so it is as stale on another core as the tenant
+    // configs are. A turns the flag off and creates a mapping; B still skips mapping reads until it reloads the
+    // configs: before this change at its next poll (pushed out of reach here), now on the message.
+    private static void assertMappingSeenByTheOtherCore(boolean notificationsOn) throws Exception {
+        TestingProcessManager.TestingProcess a = startCore(true);
+        TestingProcessManager.TestingProcess b = null;
+        try {
+            if (!usesPostgres(a)) {
+                return;
+            }
+            TenantIdentifier tenant = new TenantIdentifier(null, "ci-mapping", null);
+            AppIdentifier app = tenant.toAppIdentifier();
+            Multitenancy.addNewOrUpdateAppOrTenant(a.getProcess(), appConfigWithMappingDisabled(tenant, true), false);
+
+            // B starts with the flag on and finds no mappings, so it skips mapping reads for the app
+            b = startCore(true);
+            Main coreB = b.getProcess();
+            if (notificationsOn) {
+                awaitListening(a);
+                awaitListening(b);
+            }
+            waitUntil("the other core skips mapping reads", () -> UserIdMappingOptOut.isReadSkipped(coreB, app));
+
+            Multitenancy.addNewOrUpdateAppOrTenant(a.getProcess(), appConfigWithMappingDisabled(tenant, false),
+                    false);
+            Storage storageA = StorageLayer.getStorage(tenant, a.getProcess());
+            AuthRecipeUserInfo user = EmailPassword.signUp(tenant, storageA, a.getProcess(), "ci@example.com",
+                    "password123");
+            UserIdMapping.createUserIdMapping(a.getProcess(), app, new Storage[]{storageA},
+                    user.getSupertokensUserId(), "ci-external-id", null, false);
+
+            Storage storageB = StorageLayer.getStorage(tenant, coreB);
+            if (notificationsOn) {
+                waitUntil("the other core reads the new mapping", () -> mappingOf(coreB, app, storageB,
+                        user.getSupertokensUserId()) != null);
+                assertEquals("ci-external-id",
+                        mappingOf(coreB, app, storageB, user.getSupertokensUserId()).externalUserId);
+            } else {
+                // the mapping exists, but B still answers as if the app had none
+                Thread.sleep(1500);
+                assertTrue(UserIdMappingOptOut.isReadSkipped(coreB, app));
+                assertNull(mappingOf(coreB, app, storageB, user.getSupertokensUserId()));
+                assertNotNull(mappingOf(a.getProcess(), app, storageA, user.getSupertokensUserId()));
+            }
+        } finally {
+            a.kill();
+            assertNotNull(a.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+            if (b != null) {
+                b.kill();
+                assertNotNull(b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+            }
+        }
+    }
+
+    private static io.supertokens.pluginInterface.useridmapping.UserIdMapping mappingOf(Main main, AppIdentifier app,
+                                                                                       Storage storage,
+                                                                                       String userId) {
+        try {
+            return UserIdMapping.getUserIdMapping(main, app, storage, userId, UserIdType.SUPERTOKENS);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static TenantConfig appConfigWithMappingDisabled(TenantIdentifier tenant, boolean disabled) {
+        JsonObject coreConfig = new JsonObject();
+        coreConfig.addProperty("disable_user_id_mapping", disabled);
+        return new TenantConfig(tenant, new EmailPasswordConfig(true), new ThirdPartyConfig(false, null),
+                new PasswordlessConfig(false), null, null, coreConfig);
     }
 
     private static boolean hasMultitenancy(Main main) {
