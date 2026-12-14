@@ -472,10 +472,14 @@ public class TelemetryProvider extends ResourceDistributor.SingletonResource imp
 
         @Override
         public void recordError(String sqlState, Throwable error) {
-            if (error != null) {
-                span.recordException(error);
+            // Driver messages can contain bound values (pgjdbc includes the server Detail, e.g. the
+            // duplicate key), so like MethodSpanner only the exception type is recorded.
+            String exceptionType = error == null ? null : error.getClass().getName();
+            if (exceptionType != null) {
+                span.addEvent("exception",
+                        Attributes.of(AttributeKey.stringKey("exception.type"), exceptionType));
             }
-            span.setStatus(StatusCode.ERROR, error == null ? null : error.getMessage());
+            span.setStatus(StatusCode.ERROR, exceptionType);
             if (sqlState != null) {
                 span.setAttribute(DbAttributes.DB_RESPONSE_STATUS_CODE, sqlState);
             }
@@ -560,13 +564,15 @@ public class TelemetryProvider extends ResourceDistributor.SingletonResource imp
 
         // Install the SDK globally so GlobalOpenTelemetry.get() resolves to it even without
         // --javaagent (MethodSpanner and the javaagent-less instrumentation read the global).
-        // set() throws IllegalStateException when something else got there first (e.g. another
-        // Main in tests); that is fine - every core code path uses the instance field, not the
-        // global.
+        // set() throws IllegalStateException when something else got there first (e.g. a noop
+        // installed by an earlier GlobalOpenTelemetry.get()); the core's own DB spans, metrics
+        // and logs still work because they use the instance field, but method spans do not.
         try {
             GlobalOpenTelemetry.set(sdk);
-        } catch (IllegalStateException ignored) {
-            // global already set; our local SDK remains fully functional
+        } catch (IllegalStateException e) {
+            Logging.warn(main, TenantIdentifier.BASE_TENANT,
+                    "OpenTelemetry: could not register the built-in SDK globally, method spans will not be "
+                            + "exported: " + e.getMessage());
         }
 
         // Add hook to close SDK, which flushes logs, spans and metrics
@@ -666,8 +672,10 @@ public class TelemetryProvider extends ResourceDistributor.SingletonResource imp
         // noop. The wrapper does delegate getTracerProvider(), so comparing against
         // the noop tracer provider correctly distinguishes "agent installed" from
         // "no agent". Without this, the agent-less path silently returns the noop
-        // SDK and exports nothing.
-        OpenTelemetry global = GlobalOpenTelemetry.get();
+        // SDK and exports nothing. getOrNoop() (unlike get()) does not install the noop
+        // globally when nothing is set, which would make the later GlobalOpenTelemetry.set(sdk)
+        // in initializeOpenTelemetry fail.
+        OpenTelemetry global = GlobalOpenTelemetry.getOrNoop();
         OpenTelemetry otel;
         boolean external;
         if (global != null && global.getTracerProvider() != TracerProvider.noop()) {

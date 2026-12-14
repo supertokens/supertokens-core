@@ -35,6 +35,7 @@ import io.opentelemetry.sdk.metrics.export.MetricExporter;
 import io.opentelemetry.sdk.metrics.export.PeriodicMetricReader;
 import io.opentelemetry.sdk.resources.Resource;
 import io.opentelemetry.sdk.trace.SdkTracerProvider;
+import io.opentelemetry.sdk.trace.data.EventData;
 import io.opentelemetry.sdk.trace.data.SpanData;
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
 import io.opentelemetry.sdk.trace.export.SpanExporter;
@@ -55,6 +56,7 @@ import java.util.concurrent.TimeUnit;
 
 import static io.opentelemetry.semconv.ServiceAttributes.SERVICE_NAME;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
@@ -216,7 +218,10 @@ public class TelemetryProviderOtelTest {
             assertNotNull(span);
             span.setAttribute("app.custom_key", "custom-value");
             span.setAttribute("app.custom_count", 3L);
-            span.recordError("40001", new RuntimeException("could not serialize access"));
+            // Driver messages can carry bound values (pgjdbc includes the server Detail, e.g. the
+            // duplicate key), so none of the message may reach the exported span.
+            span.recordError("40001", new RuntimeException(
+                    "could not serialize access Detail: Key (email)=(victim@example.com)"));
             span.close();
             span.close(); // idempotent
 
@@ -236,9 +241,15 @@ public class TelemetryProviderOtelTest {
             assertEquals((Long) 3L, attrs.get(AttributeKey.longKey("app.custom_count")));
 
             assertEquals(StatusCode.ERROR, spanData.getStatus().getStatusCode());
-            assertEquals("could not serialize access", spanData.getStatus().getDescription());
+            assertEquals("java.lang.RuntimeException", spanData.getStatus().getDescription());
             assertEquals("40001", attrs.get(DbAttributes.DB_RESPONSE_STATUS_CODE));
             assertEquals("40001", attrs.get(ErrorAttributes.ERROR_TYPE));
+            assertEquals(1, spanData.getEvents().size());
+            EventData exceptionEvent = spanData.getEvents().get(0);
+            assertEquals("exception", exceptionEvent.getName());
+            assertEquals(Attributes.of(AttributeKey.stringKey("exception.type"), "java.lang.RuntimeException"),
+                    exceptionEvent.getAttributes());
+            assertFalse(spanData.toString().contains("victim@example.com"));
         }
 
         // A transaction span is INTERNAL even without an agent.
