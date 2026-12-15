@@ -9,7 +9,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `POST /bulk-import/import` takes an optional `primaryUserId` (a SuperTokens or external user id): the record's login
   methods are added to that existing primary user instead of creating a new user, in one transaction, with the same
-  conflict checks as linking. Unlike linking them afterwards, this doesn't count the user as active.
+  conflict checks as linking. A user that isn't a primary user yet is made one. Unlike linking them afterwards, this
+  doesn't count the user as active.
 
 ## [12.5.2]
 

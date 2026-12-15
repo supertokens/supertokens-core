@@ -171,7 +171,7 @@ public class ImportIntoExistingUserTest {
     }
 
     @Test
-    public void aTargetThatIsNotAPrimaryUserIsRejected() throws Exception {
+    public void aTargetThatIsNotAPrimaryUserYetIsMadeOne() throws Exception {
         TestingProcessManager.TestingProcess process = startProcess();
         if (process == null) {
             return;
@@ -179,12 +179,80 @@ public class ImportIntoExistingUserTest {
         Main main = process.getProcess();
 
         AuthRecipeUserInfo existing = EmailPassword.signUp(main, "user@example.com", "password123");
+        assertFalse(existing.isPrimaryUser);
+        String userId = existing.getSupertokensUserId();
+
         JsonObject request = thirdPartyRecord("public", "user@example.com", "google", "g-123", false);
-        request.addProperty("primaryUserId", existing.getSupertokensUserId());
+        request.addProperty("primaryUserId", userId);
+
+        JsonObject response = importUser(main, request);
+        assertEquals("OK", response.get("status").getAsString());
+        assertEquals(userId, response.get("user").getAsJsonObject().get("id").getAsString());
+
+        AuthRecipeUserInfo user = AuthRecipe.getUserById(main, userId);
+        assertTrue(user.isPrimaryUser);
+        assertEquals(2, user.loginMethods.length);
+        String thirdPartyRecipeUserId = thirdPartyRecipeUserId(user, "google", "g-123");
+        assertNotNull(thirdPartyRecipeUserId);
+
+        ThirdParty.SignInUpResponse signIn = ThirdParty.signInUp(main, "google", "g-123", "user@example.com");
+        assertFalse(signIn.createdNewUser);
+        assertEquals(userId, signIn.user.getSupertokensUserId());
+
+        assertEquals(0, countEvents(main, LifecycleEventType.ACCOUNT_LINKING.getValue(), userId,
+                thirdPartyRecipeUserId));
+        assertEquals(0, countEvents(main, LifecycleEventType.USER_IMPORT.getValue(), userId,
+                thirdPartyRecipeUserId));
+
+        stopProcess(process);
+    }
+
+    @Test
+    public void aTargetLinkedToAnotherPrimaryUserIsRejected() throws Exception {
+        TestingProcessManager.TestingProcess process = startProcess();
+        if (process == null) {
+            return;
+        }
+        Main main = process.getProcess();
+
+        AuthRecipeUserInfo primary = EmailPassword.signUp(main, "user@example.com", "password123");
+        AuthRecipe.createPrimaryUser(main, primary.getSupertokensUserId());
+        AuthRecipeUserInfo linked = EmailPassword.signUp(main, "user2@example.com", "password123");
+        AuthRecipe.linkAccounts(main, linked.getSupertokensUserId(), primary.getSupertokensUserId());
+
+        JsonObject request = thirdPartyRecord("public", "user@example.com", "google", "g-123", false);
+        request.addProperty("primaryUserId", linked.getSupertokensUserId());
 
         assertImportFails(main, request, "E049");
         assertEquals(0, thirdPartyUsers(process, "public", "google", "g-123").length);
-        assertEquals(1, AuthRecipe.getUserById(main, existing.getSupertokensUserId()).loginMethods.length);
+        assertEquals(2, AuthRecipe.getUserById(main, primary.getSupertokensUserId()).loginMethods.length);
+
+        stopProcess(process);
+    }
+
+    @Test
+    public void aTargetThatCantBecomePrimaryIsRejectedAndLeftAsItWas() throws Exception {
+        TestingProcessManager.TestingProcess process = startProcess();
+        if (process == null) {
+            return;
+        }
+        Main main = process.getProcess();
+
+        // Another primary user already holds the target's email in the same tenant, so the target can't become
+        // a primary user.
+        AuthRecipeUserInfo other = EmailPassword.signUp(main, "other@example.com", "password123");
+        AuthRecipe.createPrimaryUser(main, other.getSupertokensUserId());
+        ThirdParty.SignInUpResponse otherThirdParty = ThirdParty.signInUp(main, "github", "gh-1",
+                "user@example.com");
+        AuthRecipe.linkAccounts(main, otherThirdParty.user.getSupertokensUserId(), other.getSupertokensUserId());
+        AuthRecipeUserInfo target = EmailPassword.signUp(main, "user@example.com", "password123");
+
+        JsonObject request = thirdPartyRecord("public", "user@example.com", "google", "g-123", false);
+        request.addProperty("primaryUserId", target.getSupertokensUserId());
+
+        assertImportFails(main, request, "E052");
+        assertEquals(0, thirdPartyUsers(process, "public", "google", "g-123").length);
+        assertFalse(AuthRecipe.getUserById(main, target.getSupertokensUserId()).isPrimaryUser);
 
         stopProcess(process);
     }
@@ -256,6 +324,14 @@ public class ImportIntoExistingUserTest {
         // Nothing was committed: the login method wasn't created, and the target is unchanged.
         assertEquals(0, thirdPartyUsers(process, "public", "google", "g-123").length);
         assertEquals(1, AuthRecipe.getUserById(main, target.getSupertokensUserId()).loginMethods.length);
+
+        // The same with a target that isn't primary yet: making it primary is rolled back with the failed import.
+        AuthRecipeUserInfo notPrimary = EmailPassword.signUp(main, "third@example.com", "password123");
+        JsonObject request2 = thirdPartyRecord("public", "other@example.com", "google", "g-456", false);
+        request2.addProperty("primaryUserId", notPrimary.getSupertokensUserId());
+        assertImportFails(main, request2, "E050");
+        assertEquals(0, thirdPartyUsers(process, "public", "google", "g-456").length);
+        assertFalse(AuthRecipe.getUserById(main, notPrimary.getSupertokensUserId()).isPrimaryUser);
 
         stopProcess(process);
     }

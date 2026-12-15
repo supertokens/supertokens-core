@@ -231,7 +231,8 @@ public class BulkImport {
      *
      * <p>Only login methods can be imported this way: the record must not mark a login method as primary, and must
      * not carry an externalUserId, user metadata, user roles or TOTP devices (those belong to the existing user and
-     * have their own APIs). The target must already be a primary user.
+     * have their own APIs). If the target isn't a primary user yet (and isn't linked to one), it is made one first,
+     * in the same transaction.
      *
      * <p>Activity: this is an import, so it records no {@code account_linking} or {@code user_import} event, neither
      * of which describes it (no group is created, and no two existing groups merge). The last-active rollup credits
@@ -323,10 +324,27 @@ public class BulkImport {
                 throw importIntoExistingUserError(primaryUserId,
                         "E048: The user " + primaryUserId + " to import into doesn't exist.");
             }
-            if (!existingUser.isPrimaryUser || !existingUser.getSupertokensUserId().equals(primaryUserId)) {
+            if (!existingUser.getSupertokensUserId().equals(primaryUserId)) {
+                // The id is a login method linked into another user's group: import into that group's primary.
                 throw importIntoExistingUserError(primaryUserId, "E049: The user " + primaryUserId
-                        + " to import into is not a primary user. Make it one first, or import into the primary "
-                        + "user it is linked to.");
+                        + " to import into is linked to the primary user " + existingUser.getSupertokensUserId()
+                        + ". Import into that user instead.");
+            }
+            if (!existingUser.isPrimaryUser) {
+                // A user that isn't linked to anyone yet is made a primary user first, in this transaction, the
+                // same way POST /recipe/accountlinking/user/primary does (which records no lifecycle event: the
+                // group and its tenants don't change). If the import fails later, this is rolled back with it.
+                try {
+                    authRecipeStorage.makePrimaryUser_Transaction(appIdentifier, con, primaryUserId);
+                } catch (AccountInfoAlreadyAssociatedWithAnotherPrimaryUserIdException e) {
+                    throw importIntoExistingUserError(primaryUserId, "E052: The user " + primaryUserId
+                            + " to import into can't become a primary user: its account info is already associated "
+                            + "with another primary user (" + e.primaryUserId + ").");
+                } catch (UnknownUserIdException
+                         | CannotBecomePrimarySinceRecipeUserIdAlreadyLinkedWithPrimaryUserIdException e) {
+                    // Not reachable: the user was found above under its lock, and isn't linked to anyone.
+                    throw new StorageTransactionLogicException(e);
+                }
             }
             GroupPresence groupBefore = AuthRecipe.groupPresenceInTransaction(authRecipeStorage, appIdentifier, con,
                     primaryUserId);
