@@ -291,6 +291,80 @@ public class ImportIntoExistingUserTest {
     }
 
     @Test
+    public void theImportedLoginMethodsKeepTheirVerificationState() throws Exception {
+        TestingProcessManager.TestingProcess process = startProcess();
+        if (process == null) {
+            return;
+        }
+        Main main = process.getProcess();
+
+        AuthRecipeUserInfo existing = EmailPassword.signUp(main, "user@example.com", "password123");
+        AuthRecipe.createPrimaryUser(main, existing.getSupertokensUserId());
+        String primaryUserId = existing.getSupertokensUserId();
+
+        JsonObject request = record(
+                thirdPartyLoginMethod("public", "verified@example.com", "google", "g-verified", true, false),
+                thirdPartyLoginMethod("public", "unverified@example.com", "github", "gh-unverified", false, false));
+        request.addProperty("primaryUserId", primaryUserId);
+
+        JsonObject response = importUser(main, request);
+        assertEquals("OK", response.get("status").getAsString());
+
+        // In the response...
+        JsonObject userJson = response.get("user").getAsJsonObject();
+        assertTrue(thirdPartyLoginMethodJson(userJson, "google", "g-verified").get("verified").getAsBoolean());
+        assertFalse(thirdPartyLoginMethodJson(userJson, "github", "gh-unverified").get("verified").getAsBoolean());
+
+        // ...and when the user is read back.
+        AuthRecipeUserInfo user = AuthRecipe.getUserById(main, primaryUserId);
+        assertEquals(3, user.loginMethods.length);
+        assertTrue(thirdPartyLoginMethodOf(user, "google", "g-verified").verified);
+        assertFalse(thirdPartyLoginMethodOf(user, "github", "gh-unverified").verified);
+
+        stopProcess(process);
+    }
+
+    @Test
+    public void aLaterConflictingLoginMethodRollsBackTheWholeImport() throws Exception {
+        TestingProcessManager.TestingProcess process = startProcess();
+        if (process == null) {
+            return;
+        }
+        Main main = process.getProcess();
+        BulkImportTestUtils.createTenants(process); // t1 shares the public tenant's database
+
+        AuthRecipeUserInfo other = EmailPassword.signUp(main, "other@example.com", "password123");
+        AuthRecipe.createPrimaryUser(main, other.getSupertokensUserId());
+        // Not a primary user yet, so the import would also make it one.
+        AuthRecipeUserInfo target = EmailPassword.signUp(main, "user@example.com", "password123");
+        String targetId = target.getSupertokensUserId();
+
+        // The first login method is valid and would add tenant t1 to the target's group; the second one's email
+        // belongs to another primary user in the same tenant, so linking it fails after the first has been linked.
+        JsonObject request = record(
+                thirdPartyLoginMethod("t1", "user@example.com", "google", "g-first", true, false),
+                thirdPartyLoginMethod("public", "other@example.com", "github", "gh-second", true, false));
+        request.addProperty("primaryUserId", targetId);
+
+        assertImportFails(main, request, "E050");
+
+        // Neither login method was kept.
+        assertEquals(0, thirdPartyUsers(process, "t1", "google", "g-first").length);
+        assertEquals(0, thirdPartyUsers(process, "public", "github", "gh-second").length);
+        // The target is as it was: not primary, one login method, only in the public tenant.
+        AuthRecipeUserInfo after = AuthRecipe.getUserById(main, targetId);
+        assertFalse(after.isPrimaryUser);
+        assertEquals(1, after.loginMethods.length);
+        assertEquals(List.of("public"), new ArrayList<>(after.tenantIds));
+        // No lifecycle event of the failed import survived.
+        assertEquals(0, countEvents(main, LifecycleEventType.TENANT_ASSOCIATION.getValue(), targetId, targetId));
+        assertEquals(0, countEvents(main, LifecycleEventType.ACCOUNT_LINKING.getValue(), targetId, targetId));
+        assertEquals(0, countEvents(main, LifecycleEventType.USER_IMPORT.getValue(), targetId, targetId));
+
+        stopProcess(process);
+    }
+
+    @Test
     public void anUnknownTargetIsRejected() throws Exception {
         TestingProcessManager.TestingProcess process = startProcess();
         if (process == null) {
@@ -433,11 +507,20 @@ public class ImportIntoExistingUserTest {
     // The import generates the login method's SuperTokens user id itself, so the one given here is only a placeholder.
     private static JsonObject thirdPartyRecord(String tenantId, String email, String thirdPartyId,
                                                String thirdPartyUserId, boolean isPrimary) {
-        String superTokensUserId = io.supertokens.utils.Utils.getUUID();
-        BulkImportUser user = new BulkImportUser(superTokensUserId, null, null, List.of(), List.of(), List.of(
-                new BulkImportUser.LoginMethod(List.of(tenantId), "thirdparty", true, isPrimary,
-                        System.currentTimeMillis(), email, null, null, null, thirdPartyId, thirdPartyUserId, null,
-                        superTokensUserId)));
+        return record(thirdPartyLoginMethod(tenantId, email, thirdPartyId, thirdPartyUserId, true, isPrimary));
+    }
+
+    private static BulkImportUser.LoginMethod thirdPartyLoginMethod(String tenantId, String email,
+                                                                    String thirdPartyId, String thirdPartyUserId,
+                                                                    boolean isVerified, boolean isPrimary) {
+        return new BulkImportUser.LoginMethod(List.of(tenantId), "thirdparty", isVerified, isPrimary,
+                System.currentTimeMillis(), email, null, null, null, thirdPartyId, thirdPartyUserId, null,
+                io.supertokens.utils.Utils.getUUID());
+    }
+
+    private static JsonObject record(BulkImportUser.LoginMethod... loginMethods) {
+        BulkImportUser user = new BulkImportUser(loginMethods[0].superTokensUserId, null, null, List.of(), List.of(),
+                List.of(loginMethods));
         JsonObject json = user.toJsonObject();
         // Leave out the fields the record doesn't set (an empty roles or TOTP list is the same as none).
         json.remove("userRoles");
@@ -445,6 +528,30 @@ public class ImportIntoExistingUserTest {
         json.remove("externalUserId");
         json.remove("userMetadata");
         return json;
+    }
+
+    private static LoginMethod thirdPartyLoginMethodOf(AuthRecipeUserInfo user, String thirdPartyId,
+                                                       String thirdPartyUserId) {
+        for (LoginMethod lM : user.loginMethods) {
+            if (lM.thirdParty != null && lM.thirdParty.id.equals(thirdPartyId)
+                    && lM.thirdParty.userId.equals(thirdPartyUserId)) {
+                return lM;
+            }
+        }
+        return null;
+    }
+
+    private static JsonObject thirdPartyLoginMethodJson(JsonObject userJson, String thirdPartyId,
+                                                        String thirdPartyUserId) {
+        for (com.google.gson.JsonElement element : userJson.get("loginMethods").getAsJsonArray()) {
+            JsonObject lM = element.getAsJsonObject();
+            if (lM.has("thirdParty")
+                    && lM.get("thirdParty").getAsJsonObject().get("id").getAsString().equals(thirdPartyId)
+                    && lM.get("thirdParty").getAsJsonObject().get("userId").getAsString().equals(thirdPartyUserId)) {
+                return lM;
+            }
+        }
+        return null;
     }
 
     private static String thirdPartyRecipeUserId(AuthRecipeUserInfo user, String thirdPartyId,
