@@ -32,6 +32,10 @@ import io.supertokens.pluginInterface.exceptions.DbInitException;
 import io.supertokens.pluginInterface.exceptions.InvalidConfigException;
 import io.supertokens.pluginInterface.exceptions.StorageQueryException;
 import io.supertokens.pluginInterface.multitenancy.AppIdentifier;
+import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
+import io.supertokens.pluginInterface.authRecipe.exceptions.UnknownUserIdException;
+import io.supertokens.useridmapping.UserIdType;
+import io.supertokens.StorageAndUserIdMapping;
 import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoundException;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.utils.SemVer;
@@ -62,6 +66,9 @@ public class ImportUserAPI extends WebserverAPI {
         }
 
         JsonObject jsonUser = InputParser.parseJsonObjectOrThrowError(req);
+        // Optional: import the record's login methods into this existing primary user (a SuperTokens or external user
+        // id) instead of creating a new user.
+        String inputPrimaryUserId = InputParser.parseStringOrThrowError(jsonUser, "primaryUserId", true);
 
         AppIdentifier appIdentifier = null;
         Storage storage = null;
@@ -80,7 +87,13 @@ public class ImportUserAPI extends WebserverAPI {
         try {
             BulkImportUser user = bulkImportUserUtils.createBulkImportUserFromJSON(main, appIdentifier, jsonUser, BulkImportUserUtils.IDMode.GENERATE);
 
-            AuthRecipeUserInfo importedUser = BulkImport.importUser(main, appIdentifier, user);
+            AuthRecipeUserInfo importedUser;
+            if (inputPrimaryUserId == null) {
+                importedUser = BulkImport.importUser(main, appIdentifier, user);
+            } else {
+                importedUser = BulkImport.importLoginMethodsIntoExistingUser(main, appIdentifier, user,
+                        resolvePrimaryUserId(req, inputPrimaryUserId, appIdentifier, user));
+            }
 
             JsonObject result = new JsonObject();
             result.addProperty("status", "OK");
@@ -122,5 +135,38 @@ public class ImportUserAPI extends WebserverAPI {
         } catch (TenantOrAppNotFoundException | InvalidConfigException | DbInitException e) {
             throw new ServletException(e);
         }
+    }
+
+    // Resolves the target to its SuperTokens user id, and checks it lives in the same database as the tenants the
+    // login methods are imported into (a user's login methods all share one database).
+    private String resolvePrimaryUserId(HttpServletRequest req, String inputPrimaryUserId, AppIdentifier appIdentifier,
+                                        BulkImportUser user)
+            throws ServletException, StorageQueryException, TenantOrAppNotFoundException {
+        StorageAndUserIdMapping mappingAndStorage;
+        try {
+            mappingAndStorage = enforcePublicTenantAndGetStorageAndUserIdMappingForAppSpecificApi(req,
+                    inputPrimaryUserId, UserIdType.ANY, true);
+        } catch (UnknownUserIdException e) {
+            throw new ServletException(new BadRequestException(
+                    errorsJson("E048: The user " + inputPrimaryUserId + " to import into doesn't exist.")));
+        } catch (BadPermissionException e) {
+            throw new ServletException(e);
+        }
+        Storage importStorage = StorageLayer.getStorage(new TenantIdentifier(appIdentifier.getConnectionUriDomain(),
+                appIdentifier.getAppId(), user.loginMethods.get(0).tenantIds.get(0)), main);
+        if (!importStorage.getUserPoolId().equals(mappingAndStorage.storage.getUserPoolId())) {
+            throw new ServletException(new BadRequestException(errorsJson("E051: The user " + inputPrimaryUserId
+                    + " to import into is in a different database from the login methods' tenants.")));
+        }
+        return mappingAndStorage.userIdMapping == null ? inputPrimaryUserId
+                : mappingAndStorage.userIdMapping.superTokensUserId;
+    }
+
+    private static String errorsJson(String error) {
+        JsonArray errors = new JsonArray();
+        errors.add(new JsonPrimitive(error));
+        JsonObject errorResponseJson = new JsonObject();
+        errorResponseJson.add("errors", errors);
+        return errorResponseJson.toString();
     }
 }

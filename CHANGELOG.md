@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [12.6.0]
+
+- `POST /bulk-import/import` takes an optional `primaryUserId` (a SuperTokens or external user id): the record's login
+  methods are added to that existing primary user instead of creating a new user, in one transaction, with the same
+  conflict checks as linking. Unlike linking them afterwards, this doesn't count the user as active.
+
 ## [12.5.2]
 
 - Non-rotating OAuth refreshes (`POST /recipe/oauth/token`) of one token: identical requests in flight at the same

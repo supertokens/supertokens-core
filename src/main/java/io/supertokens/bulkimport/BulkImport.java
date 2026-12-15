@@ -64,6 +64,13 @@ import io.supertokens.pluginInterface.bulkimport.BulkImportUser.UserRole;
 import io.supertokens.pluginInterface.bulkimport.ImportUserBase;
 import io.supertokens.pluginInterface.bulkimport.PrimaryUser;
 import io.supertokens.pluginInterface.bulkimport.exceptions.BulkImportBatchInsertException;
+import io.supertokens.pluginInterface.authRecipe.exceptions.CannotLinkSinceRecipeUserIdAlreadyLinkedWithAnotherPrimaryUserIdException;
+import io.supertokens.pluginInterface.authRecipe.exceptions.InputUserIdIsNotAPrimaryUserException;
+import io.supertokens.pluginInterface.authRecipe.sqlStorage.AuthRecipeSQLStorage;
+import io.supertokens.pluginInterface.sqlStorage.TransactionConnection;
+import io.supertokens.pluginInterface.useridmapping.UserLockingStorage;
+import io.supertokens.pluginInterface.useridmapping.UserNotFoundForLockingException;
+import io.supertokens.bulkimport.exceptions.InvalidBulkImportDataException;
 import io.supertokens.pluginInterface.bulkimport.sqlStorage.BulkImportProxySQLStorage;
 import io.supertokens.pluginInterface.bulkimport.sqlStorage.BulkImportSQLStorage;
 import io.supertokens.pluginInterface.emailpassword.EmailPasswordImportUser;
@@ -213,6 +220,183 @@ public class BulkImport {
             }
             throw new StorageQueryException(e.actualException);
         }
+    }
+
+    /**
+     * Imports the login methods of {@code user} into the existing primary user {@code primaryUserId}, instead of
+     * creating a new user. Every login method is inserted as its own recipe user and then linked to the primary user
+     * in the same transaction, through the same storage call (and so the same conflict checks and account-info
+     * reservation) as {@code AuthRecipe.linkAccounts}. Nothing is committed if any login method can't be imported or
+     * linked.
+     *
+     * <p>Only login methods can be imported this way: the record must not mark a login method as primary, and must
+     * not carry an externalUserId, user metadata, user roles or TOTP devices (those belong to the existing user and
+     * have their own APIs). The target must already be a primary user.
+     *
+     * <p>Activity: this is an import, so it records no {@code account_linking} or {@code user_import} event, neither
+     * of which describes it (no group is created, and no two existing groups merge). The last-active rollup credits
+     * {@code account_linking}, so recording one would make every user who gets a login method imported count as
+     * active. What does change is the group's tenant presence: for each tenant the imported login methods bring that
+     * the group wasn't in, one {@code tenant_association} event is recorded, which is the same net effect on the
+     * per-tenant user counts as importing the login method as a new user and then linking it.
+     */
+    @UnauditedTransaction(justification = "Bulk-import proxy transaction on one held connection, like importUser: "
+            + "the lifecycle events are written by emitImportIntoExistingUserLifecycleEvents through "
+            + "startAuditedTransaction on that same connection, so they commit or roll back with the import.")
+    public static synchronized AuthRecipeUserInfo importLoginMethodsIntoExistingUser(Main main,
+            AppIdentifier appIdentifier, BulkImportUser user, String primaryUserId)
+            throws StorageQueryException, InvalidConfigException, IOException, TenantOrAppNotFoundException,
+            DbInitException, BulkImportBatchInsertException, InvalidBulkImportDataException {
+        validateUserForImportIntoExistingUser(user);
+
+        TenantIdentifier firstTenantIdentifier = new TenantIdentifier(appIdentifier.getConnectionUriDomain(),
+                appIdentifier.getAppId(), user.loginMethods.get(0).tenantIds.get(0));
+
+        try (BulkImportProxyStoragePools pools = BulkImportProxyStoragePools.openForApp(main, appIdentifier, 1);
+             BulkImportWorkerStorages storages = pools.createStoragesForWorker()) {
+            BulkImportProxySQLStorage bulkImportProxyStorage = storages.forTenant(firstTenantIdentifier);
+            return bulkImportProxyStorage.startTransaction(con -> {
+                try {
+                    importIntoExistingUserSteps(main, appIdentifier, bulkImportProxyStorage, con, user,
+                            primaryUserId);
+
+                    bulkImportProxyStorage.commitTransactionForBulkImportProxyStorage();
+
+                    AuthRecipeUserInfo updatedUser = AuthRecipe.getUserById(appIdentifier, bulkImportProxyStorage,
+                            primaryUserId);
+                    io.supertokens.useridmapping.UserIdMapping.populateExternalUserIdForUsers(main, appIdentifier,
+                            bulkImportProxyStorage, new AuthRecipeUserInfo[] { updatedUser });
+                    return updatedUser;
+                } catch (StorageTransactionLogicException e) {
+                    bulkImportProxyStorage.rollbackTransactionForBulkImportProxyStorage();
+                    throw e;
+                }
+            });
+        } catch (StorageTransactionLogicException e) {
+            if (e.actualException instanceof BulkImportBatchInsertException) {
+                throw (BulkImportBatchInsertException) e.actualException;
+            }
+            throw new StorageQueryException(e.actualException);
+        }
+    }
+
+    private static void validateUserForImportIntoExistingUser(BulkImportUser user)
+            throws InvalidBulkImportDataException {
+        List<String> errors = new ArrayList<>();
+        if (user.loginMethods.stream().anyMatch(lM -> lM.isPrimary)) {
+            errors.add("E045: A login method can't be marked isPrimary when it is imported into an existing user.");
+        }
+        if (user.externalUserId != null) {
+            errors.add("E046: externalUserId can't be set when login methods are imported into an existing user.");
+        }
+        if (user.userMetadata != null || (user.userRoles != null && !user.userRoles.isEmpty())
+                || (user.totpDevices != null && !user.totpDevices.isEmpty())) {
+            errors.add("E047: Only loginMethods can be imported into an existing user: userMetadata, userRoles and "
+                    + "totpDevices must be left out.");
+        }
+        if (!errors.isEmpty()) {
+            throw new InvalidBulkImportDataException(errors);
+        }
+    }
+
+    private static void importIntoExistingUserSteps(Main main, AppIdentifier appIdentifier, Storage storage,
+            TransactionConnection con, BulkImportUser user, String primaryUserId)
+            throws StorageTransactionLogicException {
+        try {
+            if (!Utils.isAccountLinkingEnabled(main, appIdentifier)) {
+                throw importIntoExistingUserError(primaryUserId, "E019: Account linking feature is not enabled for "
+                        + "this app. Please contact support to enable it.");
+            }
+            AuthRecipeSQLStorage authRecipeStorage = StorageUtils.getAuthRecipeStorage(storage);
+
+            // Lock the existing user first, the same row lock linking takes, so its group can't change (be linked,
+            // unlinked, deleted or moved between tenants) between reading its tenant presence and linking to it.
+            try {
+                ((UserLockingStorage) storage).lockUser(appIdentifier, con, primaryUserId);
+            } catch (UserNotFoundForLockingException e) {
+                throw importIntoExistingUserError(primaryUserId,
+                        "E048: The user " + primaryUserId + " to import into doesn't exist.");
+            }
+            AuthRecipeUserInfo existingUser = authRecipeStorage.getPrimaryUserById_Transaction(appIdentifier, con,
+                    primaryUserId);
+            if (existingUser == null) {
+                throw importIntoExistingUserError(primaryUserId,
+                        "E048: The user " + primaryUserId + " to import into doesn't exist.");
+            }
+            if (!existingUser.isPrimaryUser || !existingUser.getSupertokensUserId().equals(primaryUserId)) {
+                throw importIntoExistingUserError(primaryUserId, "E049: The user " + primaryUserId
+                        + " to import into is not a primary user. Make it one first, or import into the primary "
+                        + "user it is linked to.");
+            }
+            GroupPresence groupBefore = AuthRecipe.groupPresenceInTransaction(authRecipeStorage, appIdentifier, con,
+                    primaryUserId);
+
+            // Insert each login method as its own recipe user (none is primary, so none is linked yet), with
+            // its email verification state, then link each one to the existing user.
+            processUsersLoginMethods(main, appIdentifier, storage, List.of(user));
+            verifyMultipleEmailForAllLoginMethods(appIdentifier, storage, List.of(user));
+            for (LoginMethod loginMethod : user.loginMethods) {
+                try {
+                    authRecipeStorage.linkAccounts_Transaction(appIdentifier, con, loginMethod.superTokensUserId,
+                            primaryUserId);
+                } catch (AccountInfoAlreadyAssociatedWithAnotherPrimaryUserIdException e) {
+                    throw importIntoExistingUserError(primaryUserId, "E050: A login method can't be imported into "
+                            + "the user " + primaryUserId + ": its account info is already associated with another "
+                            + "primary user (" + e.primaryUserId + ").");
+                } catch (UnknownUserIdException | InputUserIdIsNotAPrimaryUserException
+                         | CannotLinkSinceRecipeUserIdAlreadyLinkedWithAnotherPrimaryUserIdException e) {
+                    // Not reachable: the target was checked above under its lock, and the recipe user was just
+                    // created in this transaction.
+                    throw new StorageTransactionLogicException(e);
+                }
+            }
+
+            emitImportIntoExistingUserLifecycleEvents(appIdentifier, storage, user, groupBefore);
+        } catch (StorageQueryException | TenantOrAppNotFoundException e) {
+            throw new StorageTransactionLogicException(e);
+        }
+    }
+
+    private static StorageTransactionLogicException importIntoExistingUserError(String primaryUserId,
+            String message) {
+        return new StorageTransactionLogicException(new BulkImportBatchInsertException("translated",
+                Map.of(primaryUserId, new Exception(message))));
+    }
+
+    /**
+     * Records the count-affecting effect of importing login methods into an existing user: one
+     * {@code tenant_association} on the existing group for each tenant the imported login methods add to it, each
+     * carrying the group's presence before that tenant. See {@link #importLoginMethodsIntoExistingUser} for why no
+     * {@code user_import} or {@code account_linking} event is recorded.
+     */
+    private static void emitImportIntoExistingUserLifecycleEvents(AppIdentifier appIdentifier, Storage storage,
+            BulkImportUser user, GroupPresence groupBefore)
+            throws StorageQueryException, StorageTransactionLogicException {
+        ActivityLogSQLStorage auditStorage = (ActivityLogSQLStorage) storage;
+        long now = System.currentTimeMillis();
+        String groupUserId = groupBefore.primaryOrRecipeUserId;
+        auditStorage.startAuditedTransaction(appIdentifier, con -> {
+            List<AuditLogEvent> events = new ArrayList<>();
+            List<String> presenceSoFar = new ArrayList<>(groupBefore.tenantIds);
+            for (LoginMethod loginMethod : user.loginMethods) {
+                for (String tenantId : loginMethod.tenantIds) {
+                    if (presenceSoFar.contains(tenantId)) {
+                        continue;
+                    }
+                    events.add(LifecycleAuditEvent.forTenantAssociation(appIdentifier,
+                            loginMethod.superTokensUserId, groupUserId,
+                            new GroupPresence(groupUserId, new ArrayList<>(presenceSoFar)), tenantId, now));
+                    presenceSoFar.add(tenantId);
+                }
+            }
+            if (events.isEmpty()) {
+                return AuditedResult.<Void>withoutAudit(null,
+                        "The imported login methods are only in tenants the existing user is already in, so the "
+                                + "per-tenant user counts don't change and there is no tenant_association to write.");
+            }
+            return new AuditedResult<Void>(null, events.get(0),
+                    events.subList(1, events.size()).toArray(new AuditLogEvent[0]));
+        });
     }
 
     public static void processUsersImportSteps(Main main, AppIdentifier appIdentifier,
