@@ -258,6 +258,39 @@ public class ImportIntoExistingUserTest {
     }
 
     @Test
+    public void withoutAccountLinkingTheImportIsRejectedAndNothingChanges() throws Exception {
+        TestingProcessManager.TestingProcess process = startProcess();
+        if (process == null) {
+            return;
+        }
+        Main main = process.getProcess();
+        // Account linking counts as enabled when either ACCOUNT_LINKING or MFA is, so both are left out.
+        FeatureFlagTestContent.getInstance(main).setKeyValue(FeatureFlagTestContent.ENABLED_FEATURES,
+                new EE_FEATURES[]{EE_FEATURES.MULTI_TENANCY});
+
+        AuthRecipeUserInfo existing = EmailPassword.signUp(main, "user@example.com", "password123");
+        JsonObject request = thirdPartyRecord("public", "user@example.com", "google", "g-123", false);
+        request.addProperty("primaryUserId", existing.getSupertokensUserId());
+
+        assertImportFails(main, request, "E019");
+        // The target wasn't made primary, and the login method wasn't created.
+        AuthRecipeUserInfo user = AuthRecipe.getUserById(main, existing.getSupertokensUserId());
+        assertFalse(user.isPrimaryUser);
+        assertEquals(1, user.loginMethods.length);
+        assertEquals(0, thirdPartyUsers(process, "public", "google", "g-123").length);
+
+        // Without primaryUserId, a standalone (unlinked) import still works without account linking.
+        JsonObject standalone = thirdPartyRecord("public", "user@example.com", "google", "g-123", false);
+        JsonObject response = importUser(main, standalone);
+        assertEquals("OK", response.get("status").getAsString());
+        AuthRecipeUserInfo[] imported = thirdPartyUsers(process, "public", "google", "g-123");
+        assertEquals(1, imported.length);
+        assertFalse(imported[0].isPrimaryUser);
+
+        stopProcess(process);
+    }
+
+    @Test
     public void anUnknownTargetIsRejected() throws Exception {
         TestingProcessManager.TestingProcess process = startProcess();
         if (process == null) {
