@@ -29,9 +29,16 @@ import org.junit.Test;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static io.supertokens.test.signingkeys.SigningTestHelper.assertRejectedBeforeLibrary;
 import static io.supertokens.test.signingkeys.SigningTestHelper.assertRejectedByLibrary;
@@ -89,6 +96,77 @@ public class FalconR3Test {
             } catch (IllegalArgumentException ignored) {
             }
         }
+    }
+
+    @Test
+    public void pairCheckRejectsAPrivateHalfThatIsNoFalconKeyWithoutSigning() throws Exception {
+        // Well framed (1281 bytes starting 0x59), but f, g and F are no private key: they do not satisfy the NTRU
+        // equation fG - gF = q. Bouncy Castle's signer does not stop on such a key, so the pair check has to
+        // tell without signing.
+        SigningKeyPair real = SigningAlgorithm.FALCON_R3.generateKeyPair();
+        String realPublicHalf = real.getPublicKey().getEncoded();
+        byte[] realPrivateHalf = Base64.getDecoder().decode(real.getPrivateKey().getEncoded());
+        Map<String, String> storedKeys = new LinkedHashMap<>();
+
+        // every coefficient of f, g and F is -1
+        byte[] allOnes = new byte[1281];
+        Arrays.fill(allOnes, (byte) 0xFF);
+        allOnes[0] = 0x59;
+        storedKeys.put("f = g = F = -1...", realPublicHalf + "|" + base64(allOnes));
+
+        // the same with the public half that goes with f = g, which is h = 1
+        byte[] publicOne = new byte[897];
+        publicOne[0] = 0x09;
+        publicOne[2] = 0x04;
+        storedKeys.put("f = g = F = -1..., h = 1", base64(publicOne) + "|" + base64(allOnes));
+
+        // a real key's f and g, with F = 0
+        byte[] zeroF = Arrays.copyOf(realPrivateHalf, 1281);
+        Arrays.fill(zeroF, 769, 1281, (byte) 0);
+        storedKeys.put("F = 0", realPublicHalf + "|" + base64(zeroF));
+
+        // a real key's f and g, with F = f
+        byte[] fAsF = Arrays.copyOf(realPrivateHalf, 1281);
+        for (int i = 0, bits = 0, accumulator = 0, next = 1; i < 512; i++) {
+            // f is 512 values of 6 bits, two's complement; F is one byte each
+            while (bits < 6) {
+                accumulator = (accumulator << 8) | (realPrivateHalf[next++] & 0xFF);
+                bits += 8;
+            }
+            bits -= 6;
+            fAsF[769 + i] = (byte) (((accumulator >>> bits) & 0x3F) << 26 >> 26);
+        }
+        storedKeys.put("F = f", realPublicHalf + "|" + base64(fAsF));
+
+        ExecutorService executor = Executors.newCachedThreadPool(runnable -> {
+            // a daemon, so that a pair check that does not return can't keep the test JVM alive
+            Thread thread = new Thread(runnable);
+            thread.setDaemon(true);
+            return thread;
+        });
+        try {
+            for (Map.Entry<String, String> storedKey : storedKeys.entrySet()) {
+                // parsing only looks at the lengths and the header bytes
+                SigningKeyPair keyPair = SigningAlgorithm.FALCON_R3.parseKeyPair(storedKey.getValue());
+
+                long signatures = SigningOperationCounters.getFalconSignatureCount();
+                Future<Boolean> matches = executor.submit(() -> SigningAlgorithm.falconKeyPairMatches(keyPair));
+                try {
+                    assertFalse(storedKey.getKey(), matches.get(30, TimeUnit.SECONDS));
+                } catch (TimeoutException e) {
+                    fail("The pair check did not return within 30 seconds for " + storedKey.getKey());
+                }
+                assertEquals(storedKey.getKey(), signatures, SigningOperationCounters.getFalconSignatureCount());
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+
+        // the real key is fine, and its check still costs one signature
+        long signatures = SigningOperationCounters.getFalconSignatureCount();
+        assertTrue(SigningAlgorithm.falconKeyPairMatches(SigningAlgorithm.FALCON_R3.parseKeyPair(
+                real.toStoredString())));
+        assertEquals(signatures + 1, SigningOperationCounters.getFalconSignatureCount());
     }
 
     // ---------------------------------------------------------------- what costs a Falcon signature

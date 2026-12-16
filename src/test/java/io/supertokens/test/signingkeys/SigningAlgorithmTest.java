@@ -21,6 +21,7 @@ import com.auth0.jwt.algorithms.Algorithm;
 import com.auth0.jwt.interfaces.DecodedJWT;
 import com.google.gson.JsonObject;
 import io.supertokens.jwt.exceptions.UnsupportedJWTSigningAlgorithmException;
+import io.supertokens.signingkeys.algorithms.SignatureChecks;
 import io.supertokens.signingkeys.algorithms.SigningAlgorithm;
 import io.supertokens.signingkeys.algorithms.SigningKeyPair;
 import io.supertokens.signingkeys.algorithms.SigningOperationCounters;
@@ -35,6 +36,8 @@ import java.security.KeyPair;
 import java.security.interfaces.ECPublicKey;
 import java.security.interfaces.RSAPrivateCrtKey;
 import java.security.interfaces.RSAPublicKey;
+import java.security.spec.ECFieldFp;
+import java.security.spec.ECParameterSpec;
 import java.security.spec.InvalidKeySpecException;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.X509EncodedKeySpec;
@@ -276,6 +279,53 @@ public class SigningAlgorithmTest {
         assertParsePrivateKeyFails(SigningAlgorithm.ES256, base64(p256.getPublic().getEncoded()));
         assertParsePublicKeyFails(SigningAlgorithm.ED25519, base64(ed25519.getPrivate().getEncoded()));
         assertParsePrivateKeyFails(SigningAlgorithm.ED25519, base64(ed25519.getPublic().getEncoded()));
+    }
+
+    @Test
+    public void es256ParseChecksThePublicPointAndThePrivateValue() throws Exception {
+        ECPublicKey generated = (ECPublicKey) SigningTestHelper.generateEcKeyPair("secp256r1").getPublic();
+        ECParameterSpec curve = generated.getParams();
+        BigInteger p = ((ECFieldFp) curve.getCurve().getField()).getP();
+        BigInteger n = curve.getOrder();
+        assertEquals(SignatureChecks.P256_ORDER, n);
+        BigInteger x = generated.getW().getAffineX();
+        BigInteger y = generated.getW().getAffineY();
+        BigInteger one = BigInteger.ONE;
+
+        // ---- public keys: all of them are well-formed P-256 keys, only the point differs
+        // a point of the curve, and its negative
+        SigningAlgorithm.ES256.parsePublicKey(p256PublicKey(generated, x, y));
+        SigningAlgorithm.ES256.parsePublicKey(p256PublicKey(generated, x, p.subtract(y)));
+        // off the curve
+        assertParsePublicKeyFails(SigningAlgorithm.ES256, p256PublicKey(generated, x, y.add(one).mod(p)));
+        assertParsePublicKeyFails(SigningAlgorithm.ES256, p256PublicKey(generated, x.add(one).mod(p), y));
+        assertParsePublicKeyFails(SigningAlgorithm.ES256, p256PublicKey(generated, y, x));
+        assertParsePublicKeyFails(SigningAlgorithm.ES256, p256PublicKey(generated, BigInteger.ZERO, BigInteger.ZERO));
+        // (0, sqrt(b)) is a point of the curve. With x = p instead of 0 the equation still holds mod p, but the
+        // coordinate is out of range.
+        BigInteger rootOfB = curve.getCurve().getB().modPow(p.add(one).shiftRight(2), p);
+        assertEquals(curve.getCurve().getB(), rootOfB.multiply(rootOfB).mod(p));
+        SigningAlgorithm.ES256.parsePublicKey(p256PublicKey(generated, BigInteger.ZERO, rootOfB));
+        assertParsePublicKeyFails(SigningAlgorithm.ES256, p256PublicKey(generated, p, rootOfB));
+
+        // ---- private keys: all of them are well-formed P-256 keys, only the value s differs
+        assertParsePrivateKeyFails(SigningAlgorithm.ES256, p256PrivateKey(BigInteger.ZERO));
+        assertParsePrivateKeyFails(SigningAlgorithm.ES256, p256PrivateKey(n));
+        assertParsePrivateKeyFails(SigningAlgorithm.ES256, p256PrivateKey(n.add(one)));
+        assertParsePrivateKeyFails(SigningAlgorithm.ES256, p256PrivateKey(one.shiftLeft(256).subtract(one)));
+
+        // the smallest and the largest allowed values work. Their public keys are the generator G, and -G.
+        BigInteger gx = curve.getGenerator().getAffineX();
+        BigInteger gy = curve.getGenerator().getAffineY();
+        SigningKeyPair smallest = SigningAlgorithm.ES256.parseKeyPair(
+                p256PublicKey(generated, gx, gy) + "|" + p256PrivateKey(one));
+        SigningKeyPair largest = SigningAlgorithm.ES256.parseKeyPair(
+                p256PublicKey(generated, gx, p.subtract(gy)) + "|" + p256PrivateKey(n.subtract(one)));
+        for (SigningKeyPair keyPair : new SigningKeyPair[]{smallest, largest}) {
+            String jws = createJws(keyPair, "kid");
+            assertTrue(SigningAlgorithm.verifyJws(jws, keyPair.getPublicKey()));
+        }
+        assertFalse(SigningAlgorithm.verifyJws(createJws(smallest, "kid"), largest.getPublicKey()));
     }
 
     @Test
@@ -658,6 +708,45 @@ public class SigningAlgorithmTest {
             default:
                 fail();
         }
+    }
+
+    /**
+     * The X.509 encoding of a P-256 public key with the point (x, y), whether or not that is a point of the curve:
+     * the encoding of a generated key, which ends with the 32 bytes of x and the 32 bytes of y, with those replaced.
+     */
+    private static String p256PublicKey(ECPublicKey generated, BigInteger x, BigInteger y) {
+        byte[] encoded = generated.getEncoded();
+        assertEquals(91, encoded.length);
+        // 0x04: an uncompressed point
+        assertEquals(0x04, encoded[26]);
+        System.arraycopy(unsigned32Bytes(x), 0, encoded, 27, 32);
+        System.arraycopy(unsigned32Bytes(y), 0, encoded, 59, 32);
+        return base64(encoded);
+    }
+
+    /**
+     * The PKCS#8 encoding of a P-256 private key with the value s, whether or not s is in the allowed range. The
+     * optional public key is left out.
+     */
+    private static String p256PrivateKey(BigInteger s) {
+        byte[] prefix = SigningTestHelper.hex(
+                // PrivateKeyInfo: version 0, id-ecPublicKey with prime256v1
+                "3041020100" + "301306072a8648ce3d020106082a8648ce3d030107"
+                        // an OCTET STRING with the ECPrivateKey of RFC 5915: version 1, and the 32 bytes of s
+                        + "0427" + "3025020101" + "0420");
+        byte[] encoded = Arrays.copyOf(prefix, prefix.length + 32);
+        System.arraycopy(unsigned32Bytes(s), 0, encoded, prefix.length, 32);
+        return base64(encoded);
+    }
+
+    private static byte[] unsigned32Bytes(BigInteger value) {
+        assertTrue(value.signum() >= 0 && value.bitLength() <= 256);
+        byte[] bytes = value.toByteArray();
+        byte[] result = new byte[32];
+        int length = Math.min(bytes.length, 32);
+        // toByteArray may have a leading zero byte, for the sign
+        System.arraycopy(bytes, bytes.length - length, result, 32 - length, length);
+        return result;
     }
 
     private static void assertKeyRejected(SigningAlgorithm algorithm, KeyPair keyPair) {

@@ -116,7 +116,7 @@ public enum SigningAlgorithm {
      *
      * <p>
      * Parsing signs nothing, and so does not check that the two halves belong together. For Falcon,
-     * {@link #falconKeyPairMatches(SigningKeyPair)} does that.
+     * {@link #falconKeyPairMatches(SigningKeyPair)} does that, and a parsed Falcon key must pass it before it signs.
      * </p>
      */
     public SigningKeyPair parseKeyPair(String stored) throws InvalidKeySpecException {
@@ -227,7 +227,13 @@ public enum SigningAlgorithm {
      * costs one Falcon signature, so run it once when a stored key is loaded, never per token.
      * </p>
      *
-     * @return true if the two halves belong to the same key pair
+     * <p>
+     * Parsing can't tell either whether the private half is a Falcon private key at all, and signing with one that
+     * is not may never return. This check finds out without signing, so a parsed key must pass it before it signs.
+     * </p>
+     *
+     * @return true if the two halves belong to the same key pair; false if they don't, or if the private half is
+     *         not a Falcon private key
      */
     public static boolean falconKeyPairMatches(SigningKeyPair keyPair) {
         if (keyPair.getAlgorithm() != FALCON_R3) {

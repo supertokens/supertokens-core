@@ -57,6 +57,14 @@ final class FalconR3Primitives extends AlgorithmPrimitives {
     private static final int SMALL_G_LENGTH = 384;
     private static final int BIG_F_LENGTH = 512;
 
+    // the degree n and the modulus q
+    private static final int DEGREE = 512;
+    private static final int MODULUS = 12289;
+    // f and g have 6 bits for each coefficient; F and G have 8, so no coefficient is beyond 127
+    private static final int SMALL_F_BITS = 6;
+    private static final int BIG_F_BITS = 8;
+    private static final int BIG_F_LIMIT = 127;
+
     private static final byte[] PAIR_CHECK_MESSAGE = "supertokens falcon-512-round3 pair check"
             .getBytes(StandardCharsets.US_ASCII);
 
@@ -101,8 +109,10 @@ final class FalconR3Primitives extends AlgorithmPrimitives {
     }
 
     /**
-     * Only takes the encoding apart. It runs no Falcon arithmetic and signs nothing, so it can't tell whether the key
-     * belongs to a public key: {@link #keyPairMatches} does that.
+     * Only takes the encoding apart. It runs no Falcon arithmetic and signs nothing, so it can't tell whether f, g
+     * and F are a private key at all, nor whether the key belongs to a public key: {@link #keyPairMatches} does
+     * both. A key must pass it before it signs, because Bouncy Castle's signer does not return for f, g and F that
+     * are no key.
      */
     @Override
     SigningPrivateKey parsePrivateKey(String encoded, byte[] decoded) throws InvalidKeySpecException {
@@ -175,15 +185,142 @@ final class FalconR3Primitives extends AlgorithmPrimitives {
     }
 
     /**
-     * The pair check: one signature with the private half, verified with the public half.
+     * The pair check: one signature with the private half, verified with the public half. A private half that is
+     * not an NTRU basis fails without a signature: see {@link #isNtruBasis}.
      */
     static boolean keyPairMatches(SigningKeyPair keyPair) {
         try {
-            byte[] signature = sign(keyPair.getPrivateKey().getFalconKey(), PAIR_CHECK_MESSAGE);
+            FalconPrivateKeyParameters privateKey = keyPair.getPrivateKey().getFalconKey();
+            if (!isNtruBasis(privateKey)) {
+                return false;
+            }
+            byte[] signature = sign(privateKey, PAIR_CHECK_MESSAGE);
             return SigningAlgorithm.FALCON_R3.verify(PAIR_CHECK_MESSAGE, signature, keyPair.getPublicKey());
         } catch (RuntimeException e) {
             return false;
         }
+    }
+
+    /**
+     * Whether f, g and F satisfy the NTRU equation fG - gF = q mod x^n + 1, for the G that the signer works out
+     * from them: G = gF/f mod q.
+     *
+     * <p>
+     * Key generation solves that equation, so every generated key passes. Bouncy Castle's signer only checks that G
+     * exists and is small, which holds for example when F = f, or when F = 0. With such a key it never finds a
+     * signature that is short enough, and does not return.
+     * </p>
+     */
+    private static boolean isNtruBasis(FalconPrivateKeyParameters privateKey) {
+        int[] f = decodeSigned(privateKey.getSpolyf(), SMALL_F_BITS);
+        int[] g = decodeSigned(privateKey.getG(), SMALL_F_BITS);
+        int[] bigF = decodeSigned(privateKey.getSpolyF(), BIG_F_BITS);
+        if (f == null || g == null || bigF == null) {
+            return false;
+        }
+
+        int[] h;
+        try {
+            // without the public key, Bouncy Castle works it out: h = g/f mod q. It throws if f has no inverse.
+            h = decodeModQ(new FalconPrivateKeyParameters(PARAMETERS, privateKey.getSpolyf(), privateKey.getG(),
+                    privateKey.getSpolyF(), new byte[0]).getPublicKey());
+        } catch (RuntimeException e) {
+            return false;
+        }
+        if (h == null) {
+            return false;
+        }
+
+        // G = gF/f = hF mod q, with its coefficients taken between -q/2 and q/2
+        int[] bigG = multiply(h, bigF);
+        for (int i = 0; i < DEGREE; i++) {
+            bigG[i] = Math.floorMod(bigG[i], MODULUS);
+            if (bigG[i] > MODULUS / 2) {
+                bigG[i] -= MODULUS;
+            }
+            if (Math.abs(bigG[i]) > BIG_F_LIMIT) {
+                return false;
+            }
+        }
+
+        // over the integers, and not only mod q
+        int[] fTimesBigG = multiply(f, bigG);
+        int[] gTimesBigF = multiply(g, bigF);
+        for (int i = 0; i < DEGREE; i++) {
+            if (fTimesBigG[i] - gTimesBigF[i] != (i == 0 ? MODULUS : 0)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * The product of two polynomials mod x^n + 1, over the integers. Here one factor has coefficients below q and
+     * the other one coefficients of at most 127, so a sum of n products fits an int.
+     */
+    private static int[] multiply(int[] a, int[] b) {
+        int[] product = new int[DEGREE];
+        for (int i = 0; i < DEGREE; i++) {
+            for (int j = 0; j < DEGREE; j++) {
+                if (i + j < DEGREE) {
+                    product[i + j] += a[i] * b[j];
+                } else {
+                    // x^n = -1
+                    product[i + j - DEGREE] -= a[i] * b[j];
+                }
+            }
+        }
+        return product;
+    }
+
+    /**
+     * The n coefficients of f, g or F: two's complement values of the given number of bits, most significant bit
+     * first.
+     *
+     * @return null if the length is wrong, or if a coefficient is the one value the encoding forbids, -2^(bits-1)
+     */
+    private static int[] decodeSigned(byte[] encoded, int bits) {
+        if (encoded.length * 8 != DEGREE * bits) {
+            return null;
+        }
+        int[] coefficients = new int[DEGREE];
+        int forbidden = -(1 << (bits - 1));
+        for (int i = 0; i < DEGREE; i++) {
+            // the shifts extend the sign
+            coefficients[i] = readBits(encoded, i * bits, bits) << (32 - bits) >> (32 - bits);
+            if (coefficients[i] == forbidden) {
+                return null;
+            }
+        }
+        return coefficients;
+    }
+
+    /**
+     * The n coefficients of h: values of 14 bits, most significant bit first.
+     *
+     * @return null if the length is wrong, or if a coefficient is not below q
+     */
+    private static int[] decodeModQ(byte[] encoded) {
+        int bits = 14;
+        if (encoded.length * 8 != DEGREE * bits) {
+            return null;
+        }
+        int[] coefficients = new int[DEGREE];
+        for (int i = 0; i < DEGREE; i++) {
+            coefficients[i] = readBits(encoded, i * bits, bits);
+            if (coefficients[i] >= MODULUS) {
+                return null;
+            }
+        }
+        return coefficients;
+    }
+
+    private static int readBits(byte[] bytes, int bitOffset, int bits) {
+        int value = 0;
+        for (int bit = bitOffset; bit < bitOffset + bits; bit++) {
+            value = (value << 1) | ((bytes[bit >> 3] >> (7 - (bit & 7))) & 1);
+        }
+        return value;
     }
 
     private static byte[] withHeader(byte header, byte[] rest) {
