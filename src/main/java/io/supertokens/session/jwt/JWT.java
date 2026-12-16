@@ -20,7 +20,13 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
+import io.supertokens.Main;
+import io.supertokens.jwt.exceptions.UnsupportedJWTSigningAlgorithmException;
+import io.supertokens.pluginInterface.multitenancy.AppIdentifier;
 import io.supertokens.session.accessToken.AccessToken;
+import io.supertokens.signingkeys.TokenVerifier;
+import io.supertokens.signingkeys.algorithms.SigningAlgorithm;
+import io.supertokens.signingkeys.algorithms.SigningPublicKey;
 import io.supertokens.utils.Utils;
 
 import javax.annotation.Nonnull;
@@ -99,7 +105,13 @@ public class JWT {
             throw new JWTException("JWT header missing - alg");
         }
         JsonPrimitive alg = parsedHeader.get("alg").getAsJsonPrimitive();
-        if (!alg.isString() || !alg.getAsString().equals("RS256")) {
+        if (!alg.isString()) {
+            throw new JWTException("JWT header mismatch - alg");
+        }
+        try {
+            // exact match: "EdDSA", "ED25519" or "FALCON512" are not identifiers the core signs with
+            SigningAlgorithm.fromJwsAlg(alg.getAsString());
+        } catch (UnsupportedJWTSigningAlgorithmException e) {
             throw new JWTException("JWT header mismatch - alg");
         }
 
@@ -127,7 +139,8 @@ public class JWT {
             throw new JWTException("JWT header mismatch - kid");
         }
         try {
-            return new JWTPreParseInfo(splittedInput, AccessToken.getVersionFromString(versionString), kid.getAsString());
+            return new JWTPreParseInfo(splittedInput, AccessToken.getVersionFromString(versionString),
+                    kid.getAsString(), alg.getAsString());
         } catch (RuntimeException e) {
             throw new JWTException("JWT header mismatch - version");
         }
@@ -145,6 +158,24 @@ public class JWT {
             throw new JWTException("JWT verification failed");
         }
         return new JWTInfo(new JsonParser().parse(Utils.convertFromBase64(jwt.payload)).getAsJsonObject(), jwt.version);
+    }
+
+    /**
+     * Verifies a v3+ token against the key its kid names: the key's algorithm must be the one in the token's header,
+     * and the signature must verify with it. See {@link TokenVerifier}.
+     */
+    public static JWTInfo verifyJWTAndGetPayload(Main main, AppIdentifier appIdentifier, JWTPreParseInfo jwt,
+                                                 SigningPublicKey publicKey, TokenVerifier.EntryPoint entryPoint)
+            throws JWTException {
+        if (!TokenVerifier.verify(main, appIdentifier, jwt, publicKey, entryPoint)) {
+            throw new JWTException("JWT verification failed");
+        }
+        try {
+            return new JWTInfo(new JsonParser().parse(Utils.convertFromBase64(jwt.payload)).getAsJsonObject(),
+                    jwt.version);
+        } catch (RuntimeException e) {
+            throw new JWTException("Invalid JWT");
+        }
     }
 
     public static JWTInfo getPayloadWithoutVerifying(String jwt) throws JWTException {
@@ -176,7 +207,16 @@ public class JWT {
         @Nullable
         public final String kid;
 
+        // the header's "alg", exactly as written. Legacy V1 and V2 tokens are always RS256.
+        @Nonnull
+        public final String alg;
+
         public JWTPreParseInfo(String[] splittedInput, AccessToken.VERSION version, String kid) throws JWTException {
+            this(splittedInput, version, kid, SigningAlgorithm.RS256.getJwsAlg());
+        }
+
+        public JWTPreParseInfo(String[] splittedInput, AccessToken.VERSION version, String kid, String alg)
+                throws JWTException {
             if (splittedInput.length != 3) {
                 throw new JWTException("Invalid JWT");
             }
@@ -187,6 +227,7 @@ public class JWT {
 
             this.version = version;
             this.kid = kid;
+            this.alg = alg;
         }
     }
 

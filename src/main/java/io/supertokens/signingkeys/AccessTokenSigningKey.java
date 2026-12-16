@@ -39,11 +39,12 @@ import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoun
 import io.supertokens.pluginInterface.session.SessionStorage;
 import io.supertokens.pluginInterface.session.noSqlStorage.SessionNoSQLStorage_1;
 import io.supertokens.pluginInterface.session.sqlStorage.SessionSQLStorage;
+import io.supertokens.signingkeys.algorithms.SigningAlgorithm;
+import io.supertokens.signingkeys.algorithms.SigningKeyPair;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.utils.Utils;
 import org.jetbrains.annotations.TestOnly;
 
-import java.security.NoSuchAlgorithmException;
 import java.util.*;
 import io.supertokens.auditlog.UnauditedTransaction;
 
@@ -231,21 +232,45 @@ public class AccessTokenSigningKey extends ResourceDistributor.SingletonResource
         storage.removeAccessTokenSigningKeysBefore(appIdentifier, System.currentTimeMillis() - signingKeyLifetime);
     }
 
-    @UnauditedTransaction(justification = "System signing-key or certificate housekeeping; no user-facing state change to audit.")
     public List<SigningKeys.KeyInfo> getOrCreateAndGetSigningKeys()
+            throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException {
+        return getOrCreateAndGetSigningKeys(Collections.emptyList());
+    }
+
+    /**
+     * Reads the app's dynamic keys of every algorithm, and creates the next key of each algorithm that has none
+     * able to sign: the algorithms the app's settings require (RS256 always), plus the given ones.
+     *
+     * @return the usable keys that can still verify a token, newest first
+     */
+    @UnauditedTransaction(justification = "System signing-key or certificate housekeeping; no user-facing state change to audit.")
+    List<SigningKeys.KeyInfo> getOrCreateAndGetSigningKeys(List<SigningAlgorithm> onDemandAlgorithms)
             throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException {
         this.ensureLegacyKeyTransferred();
         Storage storage = StorageLayer.getStorage(this.appIdentifier.getAsPublicTenantIdentifier(), main);
         CoreConfig config = Config.getConfig(appIdentifier.getAsPublicTenantIdentifier(), main);
 
+        final long now = System.currentTimeMillis();
+        final long updateInterval = config.getAccessTokenDynamicSigningKeyUpdateIntervalInMillis();
+        final long overlap = getDynamicSigningKeyOverlapMS();
         // Access token signing keys older than this are deleted (ms)
-        final long signingKeyLifetime = config.getAccessTokenDynamicSigningKeyUpdateIntervalInMillis()
+        final long signingKeyLifetime = updateInterval
                 + SIGNING_KEY_VALIDITY_OVERLAP * config.getAccessTokenValidityInMillis();
-        // Keys created after this timestamp can be used to sign access tokens (ms) after the overlap period
-        final long keysCreatedAfterCanSign = System.currentTimeMillis()
-                - config.getAccessTokenDynamicSigningKeyUpdateIntervalInMillis() + getDynamicSigningKeyOverlapMS();
         // Keys created after this timestamp can be used to verify access token signatures (ms)
-        final long keysCreatedAfterCanVerify = System.currentTimeMillis() - signingKeyLifetime;
+        final long keysCreatedAfterCanVerify = now - signingKeyLifetime;
+
+        // Each of these algorithms has its own series of keys. We have to generate a new key for each one for which
+        // we couldn't find a key we can use for signing (see SigningKeyRows.hasKeyAbleToSign)
+        final List<SigningAlgorithm> algorithms = new ArrayList<>(
+                SigningKeyRows.requiredAlgorithms(main, appIdentifier));
+        for (SigningAlgorithm algorithm : onDemandAlgorithms) {
+            if (!algorithms.contains(algorithm)) {
+                algorithms.add(algorithm);
+            }
+        }
+
+        final FalconPairChecks.Load falconPairChecks = FalconPairChecks.getInstance(appIdentifier, main)
+                .startDynamicLoad();
 
         // Keys we can use for signature verification
         List<SigningKeys.KeyInfo> validKeys = null;
@@ -255,43 +280,50 @@ public class AccessTokenSigningKey extends ResourceDistributor.SingletonResource
             try {
                 // start transaction
                 validKeys = sqlStorage.startTransaction(con -> {
+                    falconPairChecks.restart();
                     List<SigningKeys.KeyInfo> validKeysFromSQL = new ArrayList<>();
-
-                    // We have to generate a new key if we couldn't find one we can use for signing
-                    boolean generateNewKey = true;
 
                     KeyValueInfo[] keysFromStorage = sqlStorage.getAccessTokenSigningKeys_Transaction(appIdentifier,
                             con);
 
+                    // over every row, usable or not: creation times are the table's primary key, and the kids
+                    long newestCreatedAtTime = Long.MIN_VALUE;
                     for (KeyValueInfo key : keysFromStorage) {
+                        newestCreatedAtTime = Math.max(newestCreatedAtTime, key.createdAtTime);
                         if (keysCreatedAfterCanVerify <= key.createdAtTime) {
-                            if (keysCreatedAfterCanSign <= key.createdAtTime) {
-                                generateNewKey = false;
+                            String kid = "d-" + key.createdAtTime;
+                            SigningKeyRows.UsableRow row = SigningKeyRows.readDynamicRow(main, appIdentifier, kid,
+                                    key.value, falconPairChecks);
+                            if (row != null) {
+                                validKeysFromSQL.add(new SigningKeys.KeyInfo(kid, row.value, key.createdAtTime,
+                                        signingKeyLifetime, row.keyPair));
                             }
-                            validKeysFromSQL.add(
-                                    new SigningKeys.KeyInfo("d-" + key.createdAtTime, key.value, key.createdAtTime,
-                                            signingKeyLifetime, ACCESS_TOKEN_SIGNING_ALGO));
                         }
                     }
-                    if (generateNewKey) {
-                        String signingKey;
-                        try {
-                            Utils.PubPriKey rsaKeys = Utils.generateNewPubPriKey();
-                            signingKey = rsaKeys.toString();
-                        } catch (NoSuchAlgorithmException e) {
-                            throw new StorageTransactionLogicException(e);
+
+                    for (SigningAlgorithm algorithm : algorithms) {
+                        if (SigningKeyRows.hasKeyAbleToSign(validKeysFromSQL, algorithm, now, updateInterval,
+                                overlap)) {
+                            continue;
                         }
-                        long creationTime = System.currentTimeMillis();
-                        SigningKeys.KeyInfo newKey = new SigningKeys.KeyInfo("d-" + creationTime, signingKey,
-                                creationTime, signingKeyLifetime,
-                                ACCESS_TOKEN_SIGNING_ALGO);
+                        SigningKeyPair keyPair = algorithm.generateKeyPair();
+                        // unique in the app, also when two algorithms get a key in the same millisecond
+                        long creationTime = newestCreatedAtTime == Long.MIN_VALUE ? System.currentTimeMillis()
+                                : Math.max(System.currentTimeMillis(), newestCreatedAtTime + 1);
+                        newestCreatedAtTime = creationTime;
+                        String kid = "d-" + creationTime;
+                        String stored = SigningKeyRows.storedDynamicValue(keyPair);
                         try {
                             sqlStorage.addAccessTokenSigningKey_Transaction(appIdentifier, con,
-                                    new KeyValueInfo(newKey.value, newKey.createdAtTime));
+                                    new KeyValueInfo(stored, creationTime));
                         } catch (TenantOrAppNotFoundException e) {
                             throw new StorageTransactionLogicException(e);
                         }
-                        validKeysFromSQL.add(newKey);
+                        if (algorithm == SigningAlgorithm.FALCON_R3) {
+                            falconPairChecks.generated(kid, stored);
+                        }
+                        validKeysFromSQL.add(new SigningKeys.KeyInfo(kid, keyPair.toStoredString(), creationTime,
+                                signingKeyLifetime, keyPair));
                     }
 
                     sqlStorage.commitTransaction(con);
@@ -304,15 +336,15 @@ public class AccessTokenSigningKey extends ResourceDistributor.SingletonResource
                 throw e;
             }
         } else if (storage.getType() == STORAGE_TYPE.NOSQL_1) {
+            // only RS256 keys are created here: see SigningKeyRows.requiredAlgorithms
             SessionNoSQLStorage_1 noSQLStorage = (SessionNoSQLStorage_1) storage;
 
             while (true) {
+                falconPairChecks.restart();
                 // We need to clear the array after every retry.
                 validKeys = new ArrayList<SigningKeys.KeyInfo>();
                 // lastCreated is used to emulate transactions in the NoSQL calls
                 Long lastCreated = null;
-                // We have to generate a new key if we couldn't find one we can use for signing
-                boolean generateNewKey = true;
 
                 KeyValueInfo[] keysFromStorage = noSQLStorage.getAccessTokenSigningKeys_Transaction();
 
@@ -321,28 +353,22 @@ public class AccessTokenSigningKey extends ResourceDistributor.SingletonResource
                             : lastCreated;
 
                     if (keysCreatedAfterCanVerify <= key.createdAtTime) {
-                        if (keysCreatedAfterCanSign <= key.createdAtTime) {
-                            generateNewKey = false;
+                        String kid = "d-" + key.createdAtTime;
+                        SigningKeyRows.UsableRow row = SigningKeyRows.readDynamicRow(main, appIdentifier, kid,
+                                key.value, falconPairChecks);
+                        if (row != null) {
+                            validKeys.add(new SigningKeys.KeyInfo(kid, row.value, key.createdAtTime,
+                                    signingKeyLifetime, row.keyPair));
                         }
-                        validKeys.add(
-                                new SigningKeys.KeyInfo("d-" + key.createdAtTime, key.value, key.createdAtTime,
-                                        signingKeyLifetime,
-                                        ACCESS_TOKEN_SIGNING_ALGO));
                     }
                 }
 
-                if (generateNewKey) {
-                    String signingKey;
-                    try {
-                        Utils.PubPriKey rsaKeys = Utils.generateNewPubPriKey();
-                        signingKey = rsaKeys.toString();
-                    } catch (NoSuchAlgorithmException e) {
-                        throw new StorageTransactionLogicException(e);
-                    }
+                if (!SigningKeyRows.hasKeyAbleToSign(validKeys, SigningAlgorithm.RS256, now, updateInterval,
+                        overlap)) {
+                    SigningKeyPair keyPair = SigningAlgorithm.RS256.generateKeyPair();
                     long creationTime = System.currentTimeMillis();
-                    SigningKeys.KeyInfo newKey = new SigningKeys.KeyInfo("d-" + creationTime, signingKey, creationTime,
-                            signingKeyLifetime,
-                            ACCESS_TOKEN_SIGNING_ALGO);
+                    SigningKeys.KeyInfo newKey = new SigningKeys.KeyInfo("d-" + creationTime,
+                            keyPair.toStoredString(), creationTime, signingKeyLifetime, keyPair);
                     boolean success = noSQLStorage.addAccessTokenSigningKey_Transaction(
                             new KeyValueInfo(newKey.value, newKey.createdAtTime), lastCreated);
 
@@ -358,6 +384,9 @@ public class AccessTokenSigningKey extends ResourceDistributor.SingletonResource
         } else {
             throw new QuitProgramException("Unsupported storage type detected");
         }
+
+        // the load succeeded: its Falcon rows become the dynamic table's pair check entries
+        falconPairChecks.finish();
 
         validKeys.sort(Comparator.comparingLong((SigningKeys.KeyInfo key) -> key.createdAtTime).reversed());
 

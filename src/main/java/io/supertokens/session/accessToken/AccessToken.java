@@ -40,6 +40,9 @@ import io.supertokens.session.jwt.JWT;
 import io.supertokens.session.jwt.JWT.JWTException;
 import io.supertokens.signingkeys.JWTSigningKey;
 import io.supertokens.signingkeys.SigningKeys;
+import io.supertokens.signingkeys.TokenVerifier;
+import io.supertokens.signingkeys.algorithms.SigningAlgorithm;
+import io.supertokens.signingkeys.algorithms.SigningPublicKey;
 import io.supertokens.utils.SemVer;
 import io.supertokens.utils.Utils;
 import org.jetbrains.annotations.TestOnly;
@@ -65,7 +68,8 @@ public class AccessToken {
                                                           boolean doAntiCsrfCheck)
             throws StorageQueryException, StorageTransactionLogicException, TryRefreshTokenException,
             TenantOrAppNotFoundException, UnsupportedJWTSigningAlgorithmException {
-        List<JWTSigningKeyInfo> keyInfoList = SigningKeys.getInstance(appIdentifier, main).getAllKeys();
+        SigningKeys signingKeys = SigningKeys.getInstance(appIdentifier, main);
+        List<JWTSigningKeyInfo> keyInfoList = signingKeys.getAllKeys();
         Exception error = null;
         JWT.JWTInfo jwtInfo = null;
         JWT.JWTPreParseInfo preParseJWTInfo = null;
@@ -77,29 +81,28 @@ public class AccessToken {
         }
 
         if (preParseJWTInfo.version != VERSION.V1 && preParseJWTInfo.version != VERSION.V2) {
-            String kid = preParseJWTInfo.kid;
+            // the key is the one the kid names, of whichever algorithm: the verifier then requires that algorithm
+            // to be the one in the token's header
+            SigningPublicKey publicKey = signingKeys.getVerificationKey(preParseJWTInfo.kid);
 
-            JWTSigningKeyInfo keyInfo = SigningKeys.getInstance(appIdentifier, main).getSigningKeyById(kid);
-
-            if (keyInfo == null) {
+            if (publicKey == null) {
                 error = new TryRefreshTokenException("Key not found");
             } else {
                 try {
-                    jwtInfo = JWT.verifyJWTAndGetPayload(preParseJWTInfo,
-                            ((JWTAsymmetricSigningKeyInfo) keyInfo).publicKey);
-                } catch (NoSuchAlgorithmException e) {
-                    // This basically should never happen, but it means, that can't verify any tokens, no need to retry
-                    throw new TryRefreshTokenException(e);
+                    jwtInfo = JWT.verifyJWTAndGetPayload(main, appIdentifier, preParseJWTInfo, publicKey,
+                            TokenVerifier.EntryPoint.SESSION_VERIFY);
                 } catch (JWTException e) {
                     // This basically should never happen, but it means, that the token structure is wrong, can't verify
                     throw new TryRefreshTokenException(e);
-                } catch (InvalidKeyException e) {
-                    // TODO: I don't think this should ever happen either
-                    error = e;
                 }
             }
         } else {
             for (JWTSigningKeyInfo keyInfo : keyInfoList) {
+                // legacy tokens are RS256, and name no key: try the RSA keys only
+                if (!(keyInfo instanceof JWTAsymmetricSigningKeyInfo)
+                        || !SigningAlgorithm.RS256.getName().equalsIgnoreCase(keyInfo.algorithm)) {
+                    continue;
+                }
                 try {
                     jwtInfo = JWT.verifyJWTAndGetPayload(preParseJWTInfo,
                             ((JWTAsymmetricSigningKeyInfo) keyInfo).publicKey);
@@ -143,7 +146,7 @@ public class AccessToken {
                 ProcessState.getInstance(main).addState(PROCESS_STATE.RETRYING_ACCESS_TOKEN_JWT_VERIFICATION, error);
 
                 // remove key from memory and retry
-                SigningKeys.getInstance(appIdentifier, main).updateKeyCacheIfNotChanged(keyInfoList);
+                signingKeys.updateKeyCacheIfNotChanged(keyInfoList);
                 return AccessToken.getInfoFromAccessToken(appIdentifier, main, token, false, doAntiCsrfCheck);
             }
             throw new TryRefreshTokenException(error);
@@ -258,6 +261,23 @@ public class AccessToken {
                 useStaticKey, false, null);
     }
 
+    public static TokenInfo createNewAccessToken(TenantIdentifier tenantIdentifier, @Nonnull Main main,
+                                                 @Nonnull String sessionHandle,
+                                                 @Nonnull String recipeUserId, @Nonnull String primaryUserId,
+                                                 @Nonnull String refreshTokenHash1,
+                                                 @Nullable String parentRefreshTokenHash1,
+                                                 @Nonnull JsonObject userData, @Nullable String antiCsrfToken,
+                                                 @Nullable Long expiryTime, VERSION version, boolean useStaticKey,
+                                                 boolean applyValidityJitter,
+                                                 @Nullable Long accessTokenValidityOverride)
+            throws StorageQueryException, StorageTransactionLogicException, InvalidKeyException,
+            NoSuchAlgorithmException, TenantOrAppNotFoundException, InvalidKeySpecException, SignatureException,
+            AccessTokenPayloadError, UnsupportedJWTSigningAlgorithmException {
+        return createNewAccessToken(tenantIdentifier, main, sessionHandle, recipeUserId, primaryUserId,
+                refreshTokenHash1, parentRefreshTokenHash1, userData, antiCsrfToken, expiryTime, version,
+                useStaticKey, applyValidityJitter, accessTokenValidityOverride, null);
+    }
+
     // accessTokenValidityOverride (ms): the per-mint access token validity override (PLAN-002 decision 11, the
     // optional accessTokenValidity parameter on session create / refresh, CDI >= 5.6). Only consulted for a fresh
     // mint (expiryTime == null); when a caller pins an absolute expiryTime (verify-promote, regenerate) the override
@@ -271,7 +291,8 @@ public class AccessToken {
                                                  @Nonnull JsonObject userData, @Nullable String antiCsrfToken,
                                                  @Nullable Long expiryTime, VERSION version, boolean useStaticKey,
                                                  boolean applyValidityJitter,
-                                                 @Nullable Long accessTokenValidityOverride)
+                                                 @Nullable Long accessTokenValidityOverride,
+                                                 @Nullable SigningKeys warmedSigningKeys)
             throws StorageQueryException, StorageTransactionLogicException, InvalidKeyException,
             NoSuchAlgorithmException, TenantOrAppNotFoundException, InvalidKeySpecException, SignatureException,
             AccessTokenPayloadError, UnsupportedJWTSigningAlgorithmException {
@@ -298,16 +319,18 @@ public class AccessToken {
                 expires,
                 parentRefreshTokenHash1, userData, antiCsrfToken, now, version, tenantIdentifier);
 
+        // A mint inside a session transaction passes the instance its warm-up filled. Looking the instance up
+        // again could find a new, empty one after a config change of the app, and that one would load from storage
+        // on a second connection while the transaction holds the first.
+        SigningKeys signingKeys = warmedSigningKeys != null ? warmedSigningKeys
+                : SigningKeys.getInstance(tenantIdentifier.toAppIdentifier(), main);
         JWTSigningKeyInfo keyToUse;
         if (useStaticKey) {
-            keyToUse = SigningKeys.getInstance(tenantIdentifier.toAppIdentifier(), main)
-                    .getStaticKeyForAlgorithm(JWTSigningKey.SupportedAlgorithms.RS256);
+            keyToUse = signingKeys.getStaticKeyForAlgorithm(JWTSigningKey.SupportedAlgorithms.RS256);
         } else {
             // WithoutRefresh: minting can run inside a session transaction, where triggering a key-cache
             // refresh would check out a second DB connection while the transaction holds the first.
-            keyToUse = Utils.getJWTSigningKeyInfoFromKeyInfo(
-                    SigningKeys.getInstance(tenantIdentifier.toAppIdentifier(), main)
-                            .getLatestIssuedDynamicKeyWithoutRefresh());
+            keyToUse = Utils.getJWTSigningKeyInfoFromKeyInfo(signingKeys.getLatestIssuedDynamicKeyWithoutRefresh());
         }
 
         String token;
@@ -350,10 +373,25 @@ public class AccessToken {
             throws StorageQueryException, StorageTransactionLogicException, InvalidKeyException,
             NoSuchAlgorithmException, InvalidKeySpecException, SignatureException,
             TenantOrAppNotFoundException, UnsupportedJWTSigningAlgorithmException, AccessTokenPayloadError {
+        return createNewAccessTokenV1(tenantIdentifier, main, sessionHandle, userId, refreshTokenHash1,
+                parentRefreshTokenHash1, userData, antiCsrfToken, null);
+    }
 
+    // warmedSigningKeys: see createNewAccessToken
+    public static TokenInfo createNewAccessTokenV1(TenantIdentifier tenantIdentifier, @Nonnull Main main,
+                                                   @Nonnull String sessionHandle,
+                                                   @Nonnull String userId, @Nonnull String refreshTokenHash1,
+                                                   @Nullable String parentRefreshTokenHash1,
+                                                   @Nonnull JsonObject userData, @Nullable String antiCsrfToken,
+                                                   @Nullable SigningKeys warmedSigningKeys)
+            throws StorageQueryException, StorageTransactionLogicException, InvalidKeyException,
+            NoSuchAlgorithmException, InvalidKeySpecException, SignatureException,
+            TenantOrAppNotFoundException, UnsupportedJWTSigningAlgorithmException, AccessTokenPayloadError {
+
+        SigningKeys signingKeys = warmedSigningKeys != null ? warmedSigningKeys
+                : SigningKeys.getInstance(tenantIdentifier.toAppIdentifier(), main);
         Utils.PubPriKey signingKey = new Utils.PubPriKey(
-                SigningKeys.getInstance(tenantIdentifier.toAppIdentifier(), main)
-                        .getLatestIssuedDynamicKeyWithoutRefresh().value);
+                signingKeys.getLatestIssuedDynamicKeyWithoutRefresh().value);
         long now = System.currentTimeMillis();
         AccessTokenInfo accessToken;
 

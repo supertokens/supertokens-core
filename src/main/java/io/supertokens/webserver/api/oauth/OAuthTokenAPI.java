@@ -603,8 +603,12 @@ public class OAuthTokenAPI extends WebserverAPI {
         // connection while the outer connection is held. Any cold-start key creation or dynamic-key rotation
         // happens here, where this thread holds no connection. Mirrors Session#warmSigningMaterial and the
         // deadlock note on SigningKeys#getStaticKeyForAlgorithm (PLAN-017).
+        // The transaction below signs and verifies with this instance, never with one it looks up again: a config
+        // change of the app replaces the app's SigningKeys with a new, empty one, which would load from storage
+        // on a second connection.
+        final SigningKeys signingKeys;
         try {
-            SigningKeys signingKeys = SigningKeys.getInstance(appIdentifier, main);
+            signingKeys = SigningKeys.getInstance(appIdentifier, main);
             signingKeys.getAllKeys(); // used by getPayloadFromJWTToken to verify the exchanged access token
             if (useDynamicKey) {
                 signingKeys.getLatestIssuedDynamicKey();
@@ -688,11 +692,11 @@ public class OAuthTokenAPI extends WebserverAPI {
                     exchangeSucceeded = true;
 
                     // ── 4. Transform tokens ────────────────────────────────────────
-                    // useCacheOnlySigningKey = true: re-sign from the pre-warmed key caches only, so signing
+                    // signingKeys: re-sign from the pre-warmed key caches only, so signing
                     // never borrows a second connection while `con` is held (PLAN-017).
                     exchangeResp.jsonResponse = OAuth.transformTokens(main, appIdentifier, sqlStorage,
                             exchangeResp.jsonResponse.getAsJsonObject(),
-                            iss, accessTokenUpdate, idTokenUpdate, useDynamicKey, true);
+                            iss, accessTokenUpdate, idTokenUpdate, useDynamicKey, signingKeys);
 
                     // ── 5. Extract gid / jti / sessionHandle ───────────────────────
                     String jti = null, sessionHandle = null;
@@ -702,7 +706,7 @@ public class OAuthTokenAPI extends WebserverAPI {
                             // must not refresh the key cache (a nested transaction) while `con` is held.
                             JsonObject atPayload = OAuthToken.getPayloadFromJWTToken(appIdentifier, main,
                                     exchangeResp.jsonResponse.getAsJsonObject()
-                                            .get("access_token").getAsString(), true);
+                                            .get("access_token").getAsString(), signingKeys);
                             gid = atPayload.get("gid").getAsString();
                             jti = atPayload.get("jti").getAsString();
                             if (atPayload.has("sessionHandle")) {

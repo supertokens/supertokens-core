@@ -12,6 +12,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Nothing uses them yet: the tokens the core issues, its JWKS and its APIs are unchanged.
 - `org.bouncycastle:bcprov-jdk18on` 1.85 is now a direct dependency. The jar was already shipped, as a dependency of
   `webauthn4j-core` and `opensaml`.
+- Adds the settings `access_token_signing_algorithm` and `oauth_token_signing_algorithm` (`RS256` by default, `ES256`,
+  `Ed25519` or `Falcon-R3`), which can be set per app. They take effect on the tokens the core issues with CDI 5.9, in
+  the same release: until then every token is still signed with RS256. An app that sets one of them to another
+  algorithm gets signing keys of that algorithm next to its RS256 ones, published in its JWKS, and the core verifies
+  tokens signed with a key of any of the four algorithms. Apps that leave both settings at `RS256` get the same keys
+  and the same JWKS as before.
+- `/recipe/oauth/token/revoke` can answer `OAUTH_ERROR` with `temporarily_unavailable` (`statusCode` 503) for an
+  `ES256`, `Ed25519` or `Falcon-R3` access token whose key this core instance hasn't loaded yet. This applies on every
+  CDI version; callers retry after a few seconds.
 
 ## [12.5.2]
 

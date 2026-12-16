@@ -34,14 +34,21 @@ import io.supertokens.pluginInterface.jwt.sqlstorage.JWTRecipeSQLStorage;
 import io.supertokens.pluginInterface.multitenancy.AppIdentifier;
 import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
 import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoundException;
+import io.supertokens.pluginInterface.session.sqlStorage.SessionSQLStorage;
+import io.supertokens.signingkeys.algorithms.SigningAlgorithm;
+import io.supertokens.signingkeys.algorithms.SigningKeyPair;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.utils.Utils;
 import org.jetbrains.annotations.TestOnly;
 
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.WeakHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 import io.supertokens.auditlog.UnauditedTransaction;
 
 public class JWTSigningKey extends ResourceDistributor.SingletonResource {
@@ -119,12 +126,45 @@ public class JWTSigningKey extends ResourceDistributor.SingletonResource {
         this.main = main;
     }
 
+    /**
+     * The usable static keys of an app, as read from storage at one moment, with their parsed key pairs.
+     */
+    static final class StaticKeys {
+        // in the order storage returned them
+        final List<JWTSigningKeyInfo> keys;
+        // by kid
+        final Map<String, SigningKeyPair> keyPairs;
+
+        private StaticKeys(List<JWTSigningKeyInfo> keys, Map<String, SigningKeyPair> keyPairs) {
+            this.keys = Collections.unmodifiableList(keys);
+            this.keyPairs = Collections.unmodifiableMap(keyPairs);
+        }
+    }
+
+    // One lock per app in this JVM, for creating the first static key of an algorithm other than RS256. The
+    // storage lock taken in that transaction serialises it across core instances; this one covers the in-memory
+    // storage. Lock order: SigningKeys' refresh lock, this lock, the transaction's connection, the storage lock.
+    private static final Map<Main, Map<AppIdentifier, ReentrantLock>> FIRST_KEY_LOCKS = new WeakHashMap<>();
+
+    private static ReentrantLock firstKeyLock(Main main, AppIdentifier appIdentifier) {
+        synchronized (FIRST_KEY_LOCKS) {
+            return FIRST_KEY_LOCKS.computeIfAbsent(main, m -> new HashMap<>())
+                    .computeIfAbsent(appIdentifier, a -> new ReentrantLock());
+        }
+    }
+
+    // Creates the static key of each algorithm the app requires: RS256, and what its settings name. An app without
+    // the settings never gets a key of another algorithm.
     private void generateKeysForSupportedAlgos(Main main)
             throws TenantOrAppNotFoundException, UnsupportedJWTSigningAlgorithmException {
-        for (int i = 0; i < SupportedAlgorithms.values().length; i++) {
-            SupportedAlgorithms currentAlgorithm = SupportedAlgorithms.values()[i];
+        for (SigningAlgorithm currentAlgorithm : SigningKeyRows.requiredAlgorithms(main, appIdentifier)) {
             try {
-                JWTSigningKey.getInstance(appIdentifier, main).getOrCreateAndGetKeyForAlgorithm(currentAlgorithm);
+                if (currentAlgorithm == SigningAlgorithm.RS256) {
+                    JWTSigningKey.getInstance(appIdentifier, main)
+                            .getOrCreateAndGetKeyForAlgorithm(SupportedAlgorithms.RS256);
+                } else {
+                    createFirstKeyIfMissing(currentAlgorithm);
+                }
             } catch (StorageQueryException | StorageTransactionLogicException e) {
                 // Do nothing, when a call to /recipe/jwt POST is made the core will attempt to create a new key
             }
@@ -139,20 +179,67 @@ public class JWTSigningKey extends ResourceDistributor.SingletonResource {
      * @throws StorageQueryException            If there is an error interacting with the database
      * @throws StorageTransactionLogicException If there is an error interacting with the database
      */
-    @UnauditedTransaction(justification = "System signing-key or certificate housekeeping; no user-facing state change to audit.")
     public List<JWTSigningKeyInfo> getAllSigningKeys()
             throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException,
             UnsupportedJWTSigningAlgorithmException {
+        return loadStaticKeys().keys;
+    }
+
+    /**
+     * One load of the static keys: the usable keys in storage, after creating the key of each required algorithm
+     * that has none.
+     */
+    StaticKeys loadStaticKeys()
+            throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException,
+            UnsupportedJWTSigningAlgorithmException {
+        StaticKeys loaded = readUsableKeys();
+        if (isRequiredAlgorithmMissing(loaded)) {
+            generateKeysForSupportedAlgos(main);
+            loaded = readUsableKeys();
+        }
+        return loaded;
+    }
+
+    private boolean isRequiredAlgorithmMissing(StaticKeys loaded) throws TenantOrAppNotFoundException {
+        for (SigningAlgorithm required : SigningKeyRows.requiredAlgorithms(main, appIdentifier)) {
+            if (loaded.keyPairs.values().stream().noneMatch(keyPair -> keyPair.getAlgorithm() == required)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private StaticKeys readUsableKeys()
+            throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException {
+        List<JWTSigningKeyInfo> rows = readRows();
+
+        FalconPairChecks.Load falconPairChecks = FalconPairChecks.getInstance(appIdentifier, main).startStaticLoad();
+        List<JWTSigningKeyInfo> keys = new ArrayList<>();
+        Map<String, SigningKeyPair> keyPairs = new HashMap<>();
+        for (JWTSigningKeyInfo row : rows) {
+            SigningKeyRows.UsableRow usable = SigningKeyRows.readStaticRow(main, appIdentifier, row.keyId,
+                    row.algorithm, row.keyString, falconPairChecks);
+            if (usable != null && !keyPairs.containsKey(row.keyId)) {
+                keys.add(row);
+                keyPairs.put(row.keyId, usable.keyPair);
+            }
+        }
+        falconPairChecks.finish();
+        return new StaticKeys(keys, keyPairs);
+    }
+
+    @UnauditedTransaction(justification = "System signing-key or certificate housekeeping; no user-facing state change to audit.")
+    private List<JWTSigningKeyInfo> readRows()
+            throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException {
         // a static legacy access token signing key moves into these keys, so move it before reading them
         AccessTokenSigningKey.getInstance(appIdentifier, main).ensureLegacyKeyTransferred();
         JWTRecipeStorage storage = (JWTRecipeStorage) StorageLayer.getStorage(
                 this.appIdentifier.getAsPublicTenantIdentifier(), main);
 
-        List<JWTSigningKeyInfo> res;
         if (storage.getType() == STORAGE_TYPE.SQL) {
             JWTRecipeSQLStorage sqlStorage = (JWTRecipeSQLStorage) storage;
 
-            res = sqlStorage.startTransaction(con -> {
+            return sqlStorage.startTransaction(con -> {
                 List<JWTSigningKeyInfo> keys = sqlStorage.getJWTSigningKeys_Transaction(appIdentifier, con);
 
                 sqlStorage.commitTransaction(con);
@@ -161,17 +248,27 @@ public class JWTSigningKey extends ResourceDistributor.SingletonResource {
         } else if (storage.getType() == STORAGE_TYPE.NOSQL_1) {
             JWTRecipeNoSQLStorage_1 noSQLStorage = (JWTRecipeNoSQLStorage_1) storage;
 
-            res = noSQLStorage.getJWTSigningKeys_Transaction();
+            return noSQLStorage.getJWTSigningKeys_Transaction();
         } else {
             throw new QuitProgramException("Unsupported storage type detected");
         }
+    }
 
-        if (res.size() == 0) {
-            generateKeysForSupportedAlgos(main);
-            return getAllSigningKeys();
-        }
+    /**
+     * Creates the app's static key of an algorithm, unless it has a usable one. See
+     * {@link #getOrCreateAndGetKeyForAlgorithm(SigningAlgorithm)}.
+     */
+    void createFirstKeyIfMissing(SigningAlgorithm algorithm)
+            throws UnsupportedJWTSigningAlgorithmException, StorageQueryException, StorageTransactionLogicException,
+            TenantOrAppNotFoundException {
+        getOrCreateAndGetKeyForAlgorithm(algorithm);
+    }
 
-        return res;
+    public JWTSigningKeyInfo getOrCreateAndGetKeyForAlgorithm(SupportedAlgorithms algorithm)
+            throws UnsupportedJWTSigningAlgorithmException, StorageQueryException, StorageTransactionLogicException,
+            TenantOrAppNotFoundException {
+        // the only one there is; the keys of the other signing algorithms go through SigningAlgorithm
+        return getOrCreateAndGetKeyForAlgorithm(SigningAlgorithm.fromName(algorithm.name()));
     }
 
     /**
@@ -185,9 +282,16 @@ public class JWTSigningKey extends ResourceDistributor.SingletonResource {
      *                                                 getting/generating keys
      * @throws StorageQueryException                   If there is an error interacting with the database
      * @throws StorageTransactionLogicException        If there is an error interacting with the database
+     *
+     * <p>
+     * RS256 keeps the path it always had. The first key of another algorithm must never be created twice, so its
+     * transaction first reads the dynamic keys, where the postgresql plugin takes a blocking lock per app, then
+     * reads the static keys again and inserts only if the algorithm still has no usable key. A per-app lock in this
+     * JVM does the same for the in-memory storage.
+     * </p>
      */
     @UnauditedTransaction(justification = "System signing-key or certificate housekeeping; no user-facing state change to audit.")
-    public JWTSigningKeyInfo getOrCreateAndGetKeyForAlgorithm(SupportedAlgorithms algorithm)
+    JWTSigningKeyInfo getOrCreateAndGetKeyForAlgorithm(SigningAlgorithm signingAlgorithm)
             throws UnsupportedJWTSigningAlgorithmException, StorageQueryException, StorageTransactionLogicException,
             TenantOrAppNotFoundException {
         // a static legacy access token signing key becomes an RS256 key here; move it before deciding whether one
@@ -195,6 +299,71 @@ public class JWTSigningKey extends ResourceDistributor.SingletonResource {
         AccessTokenSigningKey.getInstance(appIdentifier, main).ensureLegacyKeyTransferred();
         JWTRecipeStorage storage = (JWTRecipeStorage) StorageLayer.getStorage(
                 this.appIdentifier.getAsPublicTenantIdentifier(), main);
+
+        if (signingAlgorithm != SigningAlgorithm.RS256) {
+            if (storage.getType() != STORAGE_TYPE.SQL) {
+                throw new UnsupportedJWTSigningAlgorithmException();
+            }
+            JWTRecipeSQLStorage sqlStorage = (JWTRecipeSQLStorage) storage;
+            SessionSQLStorage sessionStorage = (SessionSQLStorage) storage;
+            FalconPairChecks.Load falconPairChecks = FalconPairChecks.getInstance(appIdentifier, main)
+                    .startStaticLoad();
+
+            ReentrantLock firstKeyLock = firstKeyLock(main, appIdentifier);
+            firstKeyLock.lock();
+            try {
+                JWTSigningKeyInfo key = sqlStorage.startTransaction(con -> {
+                    falconPairChecks.restart();
+                    // only for the storage lock it takes
+                    sessionStorage.getAccessTokenSigningKeys_Transaction(appIdentifier, con);
+
+                    JWTSigningKeyInfo keyInfo = null;
+                    for (JWTSigningKeyInfo row : sqlStorage.getJWTSigningKeys_Transaction(appIdentifier, con)) {
+                        // a row that can't be used counts as missing, and is replaced
+                        SigningKeyRows.UsableRow usable = SigningKeyRows.readStaticRow(main, appIdentifier,
+                                row.keyId, row.algorithm, row.keyString, falconPairChecks);
+                        if (keyInfo == null && usable != null && usable.algorithm == signingAlgorithm) {
+                            keyInfo = row;
+                        }
+                    }
+
+                    if (keyInfo == null) {
+                        SigningKeyPair keyPair = signingAlgorithm.generateKeyPair();
+                        while (true) {
+                            try {
+                                keyInfo = new JWTAsymmetricSigningKeyInfo("s-" + Utils.getUUID(),
+                                        System.currentTimeMillis(), signingAlgorithm.getName(),
+                                        keyPair.getPublicKey().getEncoded(), keyPair.getPrivateKey().getEncoded());
+                                sqlStorage.setJWTSigningKey_Transaction(appIdentifier, con, keyInfo);
+                                break;
+                            } catch (DuplicateKeyIdException e) {
+                                // Retry with a new key id
+                            } catch (TenantOrAppNotFoundException e) {
+                                throw new StorageTransactionLogicException(e);
+                            }
+                        }
+                        if (signingAlgorithm == SigningAlgorithm.FALCON_R3) {
+                            falconPairChecks.generated(keyInfo.keyId, keyInfo.keyString);
+                        }
+                    }
+
+                    sqlStorage.commitTransaction(con);
+                    return keyInfo;
+                });
+                // this read every static row, so its Falcon rows become the static table's pair check entries
+                falconPairChecks.finish();
+                return key;
+            } catch (StorageTransactionLogicException e) {
+                if (e.actualException instanceof TenantOrAppNotFoundException) {
+                    throw (TenantOrAppNotFoundException) e.actualException;
+                }
+                throw e;
+            } finally {
+                firstKeyLock.unlock();
+            }
+        }
+
+        SupportedAlgorithms algorithm = SupportedAlgorithms.RS256;
 
         if (storage.getType() == STORAGE_TYPE.SQL) {
             JWTRecipeSQLStorage sqlStorage = (JWTRecipeSQLStorage) storage;

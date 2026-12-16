@@ -25,6 +25,7 @@ import io.supertokens.multitenancy.Multitenancy;
 import io.supertokens.multitenancy.MultitenancyHelper;
 import io.supertokens.pluginInterface.KeyValueInfo;
 import io.supertokens.pluginInterface.Storage;
+import io.supertokens.pluginInterface.jwt.JWTSigningKeyInfo;
 import io.supertokens.pluginInterface.jwt.sqlstorage.JWTRecipeSQLStorage;
 import io.supertokens.pluginInterface.multitenancy.AppIdentifier;
 import io.supertokens.pluginInterface.multitenancy.EmailPasswordConfig;
@@ -34,6 +35,7 @@ import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
 import io.supertokens.pluginInterface.multitenancy.ThirdPartyConfig;
 import io.supertokens.pluginInterface.session.sqlStorage.SessionSQLStorage;
 import io.supertokens.signingkeys.SigningKeys;
+import io.supertokens.signingkeys.algorithms.SigningAlgorithm;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.test.TestingProcessManager;
 import io.supertokens.test.Utils;
@@ -43,7 +45,16 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TestRule;
 
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
@@ -169,6 +180,68 @@ public class DeferredSigningKeyLoadingTest {
         assertEquals(2, SigningKeys.getInstance(app, main).getAllKeys().size());
         assertEquals(1, countAccessTokenSigningKeys((SessionSQLStorage) storage, app));
         assertEquals(1, countJWTSigningKeys((JWTRecipeSQLStorage) storage, app));
+
+        process.kill();
+        assertNotNull(process.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+    }
+
+    @Test
+    public void aStaticKeyThatLoadingSkippedIsCreatedOnceByConcurrentFirstUses() throws Exception {
+        TestingProcessManager.TestingProcess process = TestingProcessManager.startIsolatedProcess(new String[]{"../"});
+        assertNotNull(process.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STARTED));
+        Main main = process.getProcess();
+        FeatureFlagTestContent.getInstance(main)
+                .setKeyValue(FeatureFlagTestContent.ENABLED_FEATURES, new EE_FEATURES[]{EE_FEATURES.MULTI_TENANCY});
+        // the new app shares the base storage, so marking that storage covers it
+        Storage storage = StorageLayer.getStorage(main);
+        JWTRecipeSQLStorage jwtStorage = (JWTRecipeSQLStorage) storage;
+        AppIdentifier app = new AppIdentifier(null, "deferredes256" + System.nanoTime());
+        JsonObject coreConfig = new JsonObject();
+        coreConfig.addProperty("access_token_signing_algorithm", "ES256");
+
+        StorageLayer.setStorageStillInitialisingForTesting(storage, true);
+        try {
+            // creating the app loads its per-app resources, as startup or a tenant refresh does
+            Multitenancy.addNewOrUpdateAppOrTenant(main, new TenantIdentifier(null, null, null),
+                    new TenantConfig(app.getAsPublicTenantIdentifier(), new EmailPasswordConfig(true),
+                            new ThirdPartyConfig(true, null), new PasswordlessConfig(true), null, null,
+                            coreConfig));
+            // neither the RS256 keys nor the ES256 keys the setting asks for were created
+            assertEquals(0, countAccessTokenSigningKeys((SessionSQLStorage) storage, app));
+            assertEquals(0, countJWTSigningKeys(jwtStorage, app));
+        } finally {
+            StorageLayer.setStorageStillInitialisingForTesting(storage, false);
+        }
+
+        // first uses of the ES256 static key, once the storage is ready, all at the same time
+        final int concurrency = 8;
+        Set<String> kids = new HashSet<>();
+        ExecutorService executor = Executors.newFixedThreadPool(concurrency);
+        try {
+            CountDownLatch startSignal = new CountDownLatch(1);
+            List<Future<String>> results = new ArrayList<>();
+            for (int i = 0; i < concurrency; i++) {
+                results.add(executor.submit(() -> {
+                    startSignal.await();
+                    return SigningKeys.getInstance(app, main).getStaticKeyForAlgorithm(SigningAlgorithm.ES256).keyId;
+                }));
+            }
+            startSignal.countDown();
+            for (Future<String> result : results) {
+                kids.add(result.get(30, TimeUnit.SECONDS));
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+
+        // every call got the same key, and it is the only ES256 static key in storage
+        assertEquals("concurrent first uses returned different ES256 static keys: " + kids, 1, kids.size());
+        List<JWTSigningKeyInfo> rows = jwtStorage.startTransaction(
+                con -> jwtStorage.getJWTSigningKeys_Transaction(app, con));
+        List<String> es256Kids = rows.stream()
+                .filter(row -> SigningAlgorithm.ES256.getName().equals(row.algorithm))
+                .map(row -> row.keyId).collect(Collectors.toList());
+        assertEquals(new ArrayList<>(kids), es256Kids);
 
         process.kill();
         assertNotNull(process.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));

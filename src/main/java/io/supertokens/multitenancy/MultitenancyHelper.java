@@ -36,6 +36,7 @@ import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoun
 import io.supertokens.saml.SAMLCertificate;
 import io.supertokens.pluginInterface.opentelemetry.WithinOtelSpan;
 import io.supertokens.session.refreshToken.RefreshTokenKey;
+import io.supertokens.signingkeys.FalconPairChecks;
 import io.supertokens.signingkeys.AccessTokenSigningKey;
 import io.supertokens.signingkeys.JWTSigningKey;
 import io.supertokens.signingkeys.SigningKeys;
@@ -402,6 +403,8 @@ public class MultitenancyHelper extends ResourceDistributor.SingletonResource {
             apps.add(t.tenantIdentifier.toAppIdentifier());
             appsSet.add(t.tenantIdentifier.toAppIdentifier());
         }
+        // first: loading the signing keys below records the Falcon pair checks here
+        FalconPairChecks.loadForAllTenants(main, apps, tenantsThatChanged);
         AccessTokenSigningKey.loadForAllTenants(main, apps, tenantsThatChanged);
         RefreshTokenKey.loadForAllTenants(main, apps, tenantsThatChanged);
         SAMLCertificate.loadForAllTenants(main, apps, tenantsThatChanged);

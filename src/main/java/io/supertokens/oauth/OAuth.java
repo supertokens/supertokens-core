@@ -22,6 +22,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import io.supertokens.Main;
 import io.supertokens.config.Config;
+import io.supertokens.exceptions.SigningKeyNotLoadedException;
 import io.supertokens.exceptions.TryRefreshTokenException;
 import io.supertokens.featureflag.EE_FEATURES;
 import io.supertokens.featureflag.FeatureFlag;
@@ -46,6 +47,9 @@ import io.supertokens.pluginInterface.oauth.exception.DuplicateOAuthLogoutChalle
 import io.supertokens.pluginInterface.oauth.exception.OAuthClientNotFoundException;
 import io.supertokens.pluginInterface.sqlStorage.TransactionConnection;
 import io.supertokens.session.jwt.JWT.JWTException;
+import io.supertokens.signingkeys.SigningKeys;
+import io.supertokens.signingkeys.TokenVerifier;
+import io.supertokens.signingkeys.algorithms.SigningAlgorithm;
 import io.supertokens.utils.Utils;
 
 import javax.annotation.Nullable;
@@ -459,14 +463,14 @@ public class OAuth {
     }
 
     public static JsonObject transformTokens(Main main, AppIdentifier appIdentifier, Storage storage, JsonObject jsonBody, String iss, JsonObject accessTokenUpdate, JsonObject idTokenUpdate, boolean useDynamicKey) throws IOException, JWTException, InvalidKeyException, NoSuchAlgorithmException, StorageQueryException, StorageTransactionLogicException, UnsupportedJWTSigningAlgorithmException, TenantOrAppNotFoundException, InvalidKeySpecException, JWTCreationException, InvalidConfigException {
-        return transformTokens(main, appIdentifier, storage, jsonBody, iss, accessTokenUpdate, idTokenUpdate, useDynamicKey, false);
+        return transformTokens(main, appIdentifier, storage, jsonBody, iss, accessTokenUpdate, idTokenUpdate, useDynamicKey, null);
     }
 
-    // useCacheOnlySigningKey: when true, token re-signing serves signing keys from the in-memory cache only and
-    // never triggers a key-cache refresh/creation (which would open its own transaction). The non-rotating
-    // refresh handler calls this from inside its transaction after pre-warming the signing caches outside the
+    // warmedSigningKeys: when not null, token re-signing serves signing keys from that instance's in-memory cache
+    // only and never triggers a key-cache refresh/creation (which would open its own transaction). The non-rotating
+    // refresh handler calls this from inside its transaction with the instance it pre-warmed outside the
     // transaction, so this path holds no second pool connection (see OAuthTokenAPI#handleNonRotatingRefresh).
-    public static JsonObject transformTokens(Main main, AppIdentifier appIdentifier, Storage storage, JsonObject jsonBody, String iss, JsonObject accessTokenUpdate, JsonObject idTokenUpdate, boolean useDynamicKey, boolean useCacheOnlySigningKey) throws IOException, JWTException, InvalidKeyException, NoSuchAlgorithmException, StorageQueryException, StorageTransactionLogicException, UnsupportedJWTSigningAlgorithmException, TenantOrAppNotFoundException, InvalidKeySpecException, JWTCreationException, InvalidConfigException {
+    public static JsonObject transformTokens(Main main, AppIdentifier appIdentifier, Storage storage, JsonObject jsonBody, String iss, JsonObject accessTokenUpdate, JsonObject idTokenUpdate, boolean useDynamicKey, @Nullable SigningKeys warmedSigningKeys) throws IOException, JWTException, InvalidKeyException, NoSuchAlgorithmException, StorageQueryException, StorageTransactionLogicException, UnsupportedJWTSigningAlgorithmException, TenantOrAppNotFoundException, InvalidKeySpecException, JWTCreationException, InvalidConfigException {
         String atHash = null;
 
         if (jsonBody.has("refresh_token")) {
@@ -477,7 +481,7 @@ public class OAuth {
 
         if (jsonBody.has("access_token")) {
             String accessToken = jsonBody.get("access_token").getAsString();
-            accessToken = OAuthToken.reSignToken(appIdentifier, main, accessToken, iss, accessTokenUpdate, null, OAuthToken.TokenType.ACCESS_TOKEN, useDynamicKey, 0, useCacheOnlySigningKey);
+            accessToken = OAuthToken.reSignToken(appIdentifier, main, accessToken, iss, accessTokenUpdate, null, OAuthToken.TokenType.ACCESS_TOKEN, useDynamicKey, 0, warmedSigningKeys);
             jsonBody.addProperty("access_token", accessToken);
 
             // Compute at_hash as per OAuth 2.0 standard
@@ -494,7 +498,7 @@ public class OAuth {
 
         if (jsonBody.has("id_token")) {
             String idToken = jsonBody.get("id_token").getAsString();
-            idToken = OAuthToken.reSignToken(appIdentifier, main, idToken, iss, idTokenUpdate, atHash, OAuthToken.TokenType.ID_TOKEN, useDynamicKey, 0, useCacheOnlySigningKey);
+            idToken = OAuthToken.reSignToken(appIdentifier, main, idToken, iss, idTokenUpdate, atHash, OAuthToken.TokenType.ID_TOKEN, useDynamicKey, 0, warmedSigningKeys);
             jsonBody.addProperty("id_token", idToken);
         }
 
@@ -722,7 +726,8 @@ public class OAuth {
             String token) throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException, UnsupportedJWTSigningAlgorithmException {
         try {
             OAuthStorage oauthStorage = StorageUtils.getOAuthStorage(storage);
-            JsonObject payload = OAuthToken.getPayloadFromJWTToken(appIdentifier, main, token);
+            JsonObject payload = OAuthToken.getPayloadFromJWTToken(appIdentifier, main, token,
+                    TokenVerifier.EntryPoint.INTROSPECTION);
 
             if (payload.has("stt") && payload.get("stt").getAsInt() == OAuthToken.TokenType.ACCESS_TOKEN.getValue()) {
 
@@ -759,17 +764,32 @@ public class OAuth {
         oauthStorage.revokeOAuthTokenByGID(appIdentifier, gid);
     }
 
+    public static final String REVOCATION_KEY_NOT_LOADED_DESCRIPTION =
+            "The token can't be checked on this core instance yet. Retry in a few seconds.";
+
+    /**
+     * @throws OAuthAPIException temporarily_unavailable (503), when the token names an ES256, Ed25519 or Falcon-R3
+     *                           key that this core instance has not loaded, and the instance loaded its keys too
+     *                           recently to look again. Another instance may have created the key a moment ago, so
+     *                           the token may be valid, and the caller must not read "revoked" for it.
+     */
     public static void revokeAccessToken(Main main, AppIdentifier appIdentifier,
-            Storage storage, String token) throws StorageQueryException, TenantOrAppNotFoundException, UnsupportedJWTSigningAlgorithmException, StorageTransactionLogicException {
+            Storage storage, String token) throws StorageQueryException, TenantOrAppNotFoundException, UnsupportedJWTSigningAlgorithmException, StorageTransactionLogicException, OAuthAPIException {
         try {
             OAuthStorage oauthStorage = StorageUtils.getOAuthStorage(storage);
-            JsonObject payload = OAuthToken.getPayloadFromJWTToken(appIdentifier, main, token);
+            JsonObject payload = OAuthToken.getPayloadFromJWTToken(appIdentifier, main, token,
+                    TokenVerifier.EntryPoint.REVOCATION);
             if (payload.has("stt") && payload.get("stt").getAsInt() == OAuthToken.TokenType.ACCESS_TOKEN.getValue()) {
                 String jti = payload.get("jti").getAsString();
                 String gid = payload.get("gid").getAsString();
                 oauthStorage.revokeOAuthTokenByJTI(appIdentifier, gid, jti);
             }
 
+        } catch (SigningKeyNotLoadedException e) {
+            if (!SigningAlgorithm.RS256.getJwsAlg().equals(e.headerAlg)) {
+                throw new OAuthAPIException("temporarily_unavailable", REVOCATION_KEY_NOT_LOADED_DESCRIPTION, 503);
+            }
+            // an RS256 key is never created on demand: an unknown kid is an invalid token, as before
         } catch (TryRefreshTokenException e) {
             // the token is already invalid or revoked, so ignore
         }
@@ -784,7 +804,7 @@ public class OAuth {
     public static JsonObject verifyIdTokenAndGetPayload(Main main, AppIdentifier appIdentifier, Storage storage,
             String idToken) throws StorageQueryException, OAuthAPIException, TenantOrAppNotFoundException, UnsupportedJWTSigningAlgorithmException, StorageTransactionLogicException {
         try {
-            return OAuthToken.getPayloadFromJWTToken(appIdentifier, main, idToken);
+            return OAuthToken.getPayloadFromJWTToken(appIdentifier, main, idToken, TokenVerifier.EntryPoint.LOGOUT);
         } catch (TryRefreshTokenException e) {
             // invalid id token
             throw new OAuthAPIException("invalid_request", "The request is missing a required parameter, includes an invalid parameter value, includes a parameter more than once, or is otherwise malformed.", 400);
