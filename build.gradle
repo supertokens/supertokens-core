@@ -71,6 +71,11 @@ dependencies {
     // https://mvnrepository.com/artifact/com.auth0/java-jwt
     implementation 'com.auth0:java-jwt:4.4.0'
 
+    // https://mvnrepository.com/artifact/org.bouncycastle/bcprov-jdk18on
+    // Used directly for the Falcon-512 (round 3) signing primitives; it was already on the
+    // classpath through webauthn4j-core / opensaml. Keep in step with the constraint below.
+    implementation 'org.bouncycastle:bcprov-jdk18on:1.85'
+
     // https://mvnrepository.com/artifact/com.lambdaworks/scrypt
     implementation group: 'com.lambdaworks', name: 'scrypt', version: '1.4.0'
 
@@ -190,6 +195,11 @@ test {
         environment 'TEST_OAUTH_HOST',        _oauthHost
         environment 'TEST_OAUTH_PUBLIC_PORT', _oauthPublicPort
         environment 'TEST_OAUTH_ADMIN_PORT',  _oauthAdminPort
+    }
+    // SigningAlgorithmBenchmark is skipped unless asked for:
+    // ./gradlew :supertokens-core:test --tests '*SigningAlgorithmBenchmark' -DsigningBenchmark=true
+    if (System.getProperty('signingBenchmark') != null) {
+        systemProperty 'signingBenchmark', System.getProperty('signingBenchmark')
     }
     testLogging {
         outputs.upToDateWhen { false }
