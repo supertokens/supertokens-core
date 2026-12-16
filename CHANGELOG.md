@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Adds the signing primitives for ES256, Ed25519 and round-3 Falcon-512 next to RS256, in
+  `io.supertokens.signingkeys.algorithms`: key generation and parsing, JWS signing and verification, and JWK export.
+  Nothing uses them yet: the tokens the core issues, its JWKS and its APIs are unchanged.
+- `org.bouncycastle:bcprov-jdk18on` 1.85 is now a direct dependency. The jar was already shipped, as a dependency of
+  `webauthn4j-core` and `opensaml`.
+
 ## [12.5.2]
 
 - Non-rotating OAuth refreshes (`POST /recipe/oauth/token`) of one token: identical requests in flight at the same
