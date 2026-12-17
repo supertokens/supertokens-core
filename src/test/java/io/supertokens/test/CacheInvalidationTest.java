@@ -34,6 +34,7 @@ import io.supertokens.pluginInterface.Storage;
 import io.supertokens.pluginInterface.authRecipe.AuthRecipeUserInfo;
 import io.supertokens.pluginInterface.multitenancy.*;
 import io.supertokens.pluginInterface.sqlStorage.SQLStorage;
+import io.supertokens.session.Session;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.useridmapping.UserIdMapping;
 import io.supertokens.useridmapping.UserIdMappingOptOut;
@@ -49,6 +50,8 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 import static org.junit.Assert.*;
@@ -318,24 +321,7 @@ public class CacheInvalidationTest {
             awaitFirstReload(b);
 
             // the other core's reload cannot get past the lock it loads tenants under
-            CountDownLatch lockHeld = new CountDownLatch(1);
-            Thread lockHolder = new Thread(() -> {
-                try {
-                    coreB.getResourceDistributor().withResourceDistributorLock(() -> {
-                        lockHeld.countDown();
-                        try {
-                            releaseLock.await();
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                        }
-                        return null;
-                    });
-                } catch (ResourceDistributor.FuncException e) {
-                    throw new IllegalStateException(e);
-                }
-            });
-            lockHolder.start();
-            lockHeld.await();
+            holdResourceLockUntil(coreB, releaseLock);
             Multitenancy.addNewOrUpdateAppOrTenant(a.getProcess(),
                     tenantConfig(new TenantIdentifier(null, "ci-shutdown", null), true), false);
             waitUntil("the other core's reload is waiting for the lock", () -> Thread.getAllStackTraces().keySet()
@@ -352,6 +338,133 @@ public class CacheInvalidationTest {
             assertFalse(shutdown.isAlive());
         } finally {
             releaseLock.countDown();
+            a.kill();
+            b.kill();
+            assertNotNull(a.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+            assertNotNull(b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+        }
+    }
+
+    // An app is created in two steps: its config in the base storage, then its row in its own storage, which its
+    // signing keys refer to. The other cores must hear of it after the second step, or they load an app they
+    // cannot create keys for.
+    @Test
+    public void theOtherCoreHearsOfANewAppOnlyOnceItIsInItsOwnStorage() throws Exception {
+        TestingProcessManager.TestingProcess a = startCore(true);
+        TestingProcessManager.TestingProcess b = startCore(true);
+        CountDownLatch releaseLock = new CountDownLatch(1);
+        try {
+            if (!usesPostgres(a)) {
+                return;
+            }
+            awaitListening(a);
+            awaitListening(b);
+            Main coreA = a.getProcess();
+            Main coreB = b.getProcess();
+            awaitFirstReload(b);
+            TenantIdentifier app = new TenantIdentifier(null, "ci-two-steps", null);
+
+            // holds the creating core between the two steps: its second one, an insert, waits for this lock
+            holdLockAgainstWritesToTheAppsTableUntil((SQLStorage) StorageLayer.getBaseStorage(coreA), releaseLock);
+            AtomicReference<Exception> failure = new AtomicReference<>();
+            Thread creator = new Thread(() -> {
+                try {
+                    Multitenancy.addNewOrUpdateAppOrTenant(coreA, tenantConfig(app, true), false);
+                } catch (Exception e) {
+                    failure.set(e);
+                }
+            });
+            creator.start();
+            waitUntil("the app's config is in the base storage", () -> isInBaseStorage(coreA, app));
+            Thread.sleep(1500);
+            assertTrue(creator.isAlive());
+            assertNull("the other core was told of the app before it was in its own storage",
+                    tenantIn(coreB, app));
+
+            releaseLock.countDown();
+            creator.join(10000);
+            assertFalse(creator.isAlive());
+            assertNull(failure.get());
+            waitUntil("the other core can create a session for the new app", () -> canCreateSession(coreB, app));
+        } finally {
+            releaseLock.countDown();
+            a.kill();
+            b.kill();
+            assertNotNull(a.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+            assertNotNull(b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+        }
+    }
+
+    // Tenant configs live in the base database only, so a "tenant configs changed" message that arrives from
+    // another database (a tenant's own) is not from a core and must not cause a reload.
+    @Test
+    public void aTenantConfigMessageFromADatabaseThatIsNotTheBaseOneIsIgnored() throws Exception {
+        TestingProcessManager.TestingProcess a = startCore(true);
+        TestingProcessManager.TestingProcess b = startCore(true);
+        try {
+            if (!usesPostgres(a)) {
+                return;
+            }
+            awaitListening(a);
+            awaitListening(b);
+            Main coreB = b.getProcess();
+            awaitFirstReload(b);
+            SQLStorage tenantDatabase = createTenantWithItsOwnDatabase(a.getProcess(), coreB);
+
+            // an app written without the message, so only a reload of the tenant list shows it to the other core
+            TenantIdentifier app = new TenantIdentifier(null, "ci-scope", null);
+            StorageLayer.getMultitenancyStorage(a.getProcess()).createTenant(tenantConfig(app, true));
+            ((MultitenancyStorage) StorageLayer.getBaseStorage(a.getProcess())).addTenantIdInTargetStorage(app);
+
+            publish(tenantDatabase, "1|not-a-core|tc||public|public");
+            Thread.sleep(2500);
+            assertNull("a message from a tenant's database made the other core reload the tenant list",
+                    tenantIn(coreB, app));
+
+            // control: the same message on the base database does
+            publish((SQLStorage) StorageLayer.getBaseStorage(a.getProcess()), "1|not-a-core|tc||public|public");
+            waitUntil("the other core has the app", () -> tenantIn(coreB, app) != null);
+        } finally {
+            a.kill();
+            b.kill();
+            assertNotNull(a.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+            assertNotNull(b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+        }
+    }
+
+    // An app's enabled features live in the app's own database, so a message that names an app of another
+    // database is not from a core and must not make the other core read that app's features.
+    @Test
+    public void anEnabledFeaturesMessageFromADatabaseThatDoesNotHoldTheAppIsIgnored() throws Exception {
+        TestingProcessManager.TestingProcess a = startCore(true);
+        // without the features set for testing: this core reads them from the database, and caches them
+        TestingProcessManager.TestingProcess b = startCore(false);
+        try {
+            if (!usesPostgres(a)) {
+                return;
+            }
+            awaitListening(a);
+            awaitListening(b);
+            Main coreB = b.getProcess();
+            awaitFirstReload(b);
+            SQLStorage tenantDatabase = createTenantWithItsOwnDatabase(a.getProcess(), coreB);
+
+            writeEnabledFeatures(a.getProcess(), "[]", false);
+            waitUntil("the other core caches that no features are enabled", () -> !hasMultitenancy(coreB));
+            // a change of the base app's features that no message tells of
+            writeEnabledFeatures(a.getProcess(), "[\"MULTI_TENANCY\"]", false);
+            assertFalse(hasMultitenancy(coreB));
+
+            // the base app, named on the tenant's database
+            publish(tenantDatabase, "1|not-a-core|ff||public");
+            Thread.sleep(2500);
+            assertFalse("a message from another database made the other core reload the app's enabled features",
+                    hasMultitenancy(coreB));
+
+            // control: the same message on the app's own database does
+            publish((SQLStorage) StorageLayer.getBaseStorage(a.getProcess()), "1|not-a-core|ff||public");
+            waitUntil("the other core reloaded the enabled features", () -> hasMultitenancy(coreB));
+        } finally {
             a.kill();
             b.kill();
             assertNotNull(a.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
@@ -488,7 +601,10 @@ public class CacheInvalidationTest {
     }
 
     private static void publish(Main main, String... payloads) throws Exception {
-        SQLStorage storage = (SQLStorage) StorageLayer.getBaseStorage(main);
+        publish((SQLStorage) StorageLayer.getBaseStorage(main), payloads);
+    }
+
+    private static void publish(SQLStorage storage, String... payloads) throws Exception {
         storage.startTransaction(con -> {
             for (String payload : payloads) {
                 storage.publishCacheInvalidation_Transaction(con, payload);
@@ -498,18 +614,118 @@ public class CacheInvalidationTest {
         });
     }
 
+    // Holds the lock a core loads tenants under until the latch is released; returns once it is held.
+    private static void holdResourceLockUntil(Main main, CountDownLatch release) throws InterruptedException {
+        CountDownLatch lockHeld = new CountDownLatch(1);
+        Thread lockHolder = new Thread(() -> {
+            try {
+                main.getResourceDistributor().withResourceDistributorLock(() -> {
+                    lockHeld.countDown();
+                    try {
+                        release.await();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return null;
+                });
+            } catch (ResourceDistributor.FuncException e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        lockHolder.start();
+        lockHeld.await();
+    }
+
+    // Holds a lock that keeps new rows out of the apps table (reads go on) until the latch is released; returns
+    // once it is held.
+    private static void holdLockAgainstWritesToTheAppsTableUntil(SQLStorage storage, CountDownLatch release)
+            throws InterruptedException {
+        CountDownLatch lockHeld = new CountDownLatch(1);
+        Thread lockHolder = new Thread(() -> {
+            try {
+                storage.startTransaction(con -> {
+                    Connection sqlCon = (Connection) con.getConnection();
+                    try (PreparedStatement pst = sqlCon.prepareStatement(
+                            "LOCK TABLE apps IN SHARE ROW EXCLUSIVE MODE")) {
+                        pst.execute();
+                        lockHeld.countDown();
+                        try {
+                            release.await();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        storage.commitTransaction(con);
+                        return null;
+                    }
+                });
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        lockHolder.start();
+        assertTrue(lockHeld.await(10, TimeUnit.SECONDS));
+    }
+
+    private static boolean isInBaseStorage(Main main, TenantIdentifier tenantIdentifier) {
+        try {
+            for (TenantConfig tenant : StorageLayer.getMultitenancyStorage(main).getAllTenants()) {
+                if (tenant.tenantIdentifier.equals(tenantIdentifier)) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static boolean canCreateSession(Main main, TenantIdentifier tenantIdentifier) {
+        try {
+            return Session.createNewSession(tenantIdentifier, StorageLayer.getStorage(tenantIdentifier, main), main,
+                    "user-id", new JsonObject(), new JsonObject()) != null;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // A tenant on a database of its own, created through one core; returns that database once both cores listen
+    // on it too.
+    private static SQLStorage createTenantWithItsOwnDatabase(Main main, Main otherCore) throws Exception {
+        TenantIdentifier tenant = new TenantIdentifier(null, null, "ci-own-db");
+        JsonObject coreConfig = new JsonObject();
+        StorageLayer.getBaseStorage(main).modifyConfigToAddANewUserPoolForTesting(coreConfig, 1);
+        Multitenancy.addNewOrUpdateAppOrTenant(main, new TenantConfig(tenant, new EmailPasswordConfig(true),
+                new ThirdPartyConfig(false, null), new PasswordlessConfig(false), null, null, coreConfig), false);
+        waitUntil("the other core has the tenant", () -> tenantIn(otherCore, tenant) != null);
+        SQLStorage tenantDatabase = (SQLStorage) StorageLayer.getStorage(tenant, main);
+        assertNotEquals(StorageLayer.getBaseStorage(main).getUserPoolId(), tenantDatabase.getUserPoolId());
+        waitUntil("both cores listen on the tenant's database",
+                () -> countListenerConnections(tenantDatabase) == 2);
+        // each core reloads once when it starts listening on a database: let that pass
+        Thread.sleep(2500);
+        return tenantDatabase;
+    }
+
     private static int terminateListenerConnections(Main main) throws Exception {
-        return queryInt(main, "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity"
-                + " WHERE application_name = ? AND datname = current_database()");
+        return queryInt((SQLStorage) StorageLayer.getBaseStorage(main),
+                "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity"
+                        + " WHERE application_name = ? AND datname = current_database()");
     }
 
     private static int countListenerConnections(Main main) throws Exception {
-        return queryInt(main, "SELECT count(*) FROM pg_stat_activity"
-                + " WHERE application_name = ? AND datname = current_database()");
+        return countListenerConnections((SQLStorage) StorageLayer.getBaseStorage(main));
     }
 
-    private static int queryInt(Main main, String sql) throws Exception {
-        SQLStorage storage = (SQLStorage) StorageLayer.getBaseStorage(main);
+    private static int countListenerConnections(SQLStorage storage) {
+        try {
+            return queryInt(storage, "SELECT count(*) FROM pg_stat_activity"
+                    + " WHERE application_name = ? AND datname = current_database()");
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static int queryInt(SQLStorage storage, String sql) throws Exception {
         return storage.startTransaction(con -> {
             Connection sqlCon = (Connection) con.getConnection();
             try (PreparedStatement pst = sqlCon.prepareStatement(sql)) {

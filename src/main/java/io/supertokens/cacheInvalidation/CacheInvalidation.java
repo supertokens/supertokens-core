@@ -59,7 +59,10 @@ import java.util.concurrent.locks.ReentrantLock;
  * <p>Nothing tells who sent a message: PostgreSQL lets any role that can connect to the database send one. A message
  * can only make the receiver reload, so what is bounded here is how often it reloads: the next reload starts no
  * sooner than {@link #MIN_APPLY_INTERVAL_MS} after the previous one ended, and at most
- * {@link #MAX_FEATURE_FLAG_APPS_PENDING} apps are remembered one by one.
+ * {@link #MAX_FEATURE_FLAG_APPS_PENDING} apps are remembered one by one. A message is also acted on only for what
+ * the database it arrived on holds, which is where a core publishes it: the tenant configs on the base database,
+ * an app's enabled features on the app's own database. So a role of one tenant's database cannot make the core
+ * reload the tenant list or the enabled features of apps in other databases.
  */
 public class CacheInvalidation extends ResourceDistributor.SingletonResource {
 
@@ -82,7 +85,8 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
 
     private final ReentrantLock pendingLock = new ReentrantLock();
     private boolean tenantConfigsPending = false;
-    private final Set<AppIdentifier> featureFlagAppsPending = new HashSet<>();
+    // app -> the user pools (databases) on which a message named it
+    private final Map<AppIdentifier, Set<String>> featureFlagAppsPending = new HashMap<>();
     private final Set<String> featureFlagUserPoolsPending = new HashSet<>();
     // true from when a reload is scheduled until it has finished
     private boolean applyScheduled = false;
@@ -104,7 +108,7 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
         }
     }
 
-    private static boolean isEnabled(Main main) {
+    public static boolean isEnabled(Main main) {
         return Config.getBaseConfig(main).isCacheInvalidationNotificationsEnabled();
     }
 
@@ -253,8 +257,13 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
             if (FEATURE_FLAG.equals(parts[2]) && parts.length >= 5) {
                 AppIdentifier app = new AppIdentifier(parts[3], parts[4]);
                 schedule(() -> {
-                    if (featureFlagAppsPending.size() < MAX_FEATURE_FLAG_APPS_PENDING) {
-                        featureFlagAppsPending.add(app);
+                    Set<String> namedOn = featureFlagAppsPending.get(app);
+                    if (namedOn != null) {
+                        namedOn.add(userPoolId);
+                    } else if (featureFlagAppsPending.size() < MAX_FEATURE_FLAG_APPS_PENDING) {
+                        // whether the app lives in this database is checked when the reload runs: by then a
+                        // tenant config change that arrived with this message has been applied
+                        featureFlagAppsPending.put(app, new HashSet<>(Set.of(userPoolId)));
                     } else {
                         // too many to remember one by one (the app is whatever the sender wrote): reload every
                         // app of this database instead
@@ -262,15 +271,22 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
                     }
                 });
             } else if (TENANT_CONFIG.equals(parts[2])) {
-                schedule(() -> tenantConfigsPending = true);
+                // the tenant configs live in the base database only; a core never publishes this anywhere else
+                if (isBaseDatabase()) {
+                    schedule(() -> tenantConfigsPending = true);
+                }
             }
+        }
+
+        private boolean isBaseDatabase() {
+            return userPoolId.equals(StorageLayer.getBaseStorage(main).getUserPoolId());
         }
 
         @Override
         public void onConnected() {
             // anything committed before we listened may have been missed: reload what this database holds
             ProcessState.getInstance(main).addState(ProcessState.PROCESS_STATE.CACHE_INVALIDATION_LISTENING, null);
-            boolean isBase = userPoolId.equals(StorageLayer.getBaseStorage(main).getUserPoolId());
+            boolean isBase = isBaseDatabase();
             schedule(() -> {
                 featureFlagUserPoolsPending.add(userPoolId);
                 if (isBase) {
@@ -318,12 +334,12 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
 
     private void apply() {
         boolean tenantConfigs;
-        Set<AppIdentifier> apps;
+        Map<AppIdentifier, Set<String>> appsNamed;
         Set<String> userPools;
         pendingLock.lock();
         try {
             tenantConfigs = tenantConfigsPending;
-            apps = new HashSet<>(featureFlagAppsPending);
+            appsNamed = new HashMap<>(featureFlagAppsPending);
             userPools = new HashSet<>(featureFlagUserPoolsPending);
             tenantConfigsPending = false;
             featureFlagAppsPending.clear();
@@ -341,6 +357,18 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
                 // flags included) of the tenants that changed
                 MultitenancyHelper.getInstance(main)
                         .refreshTenantsInCoreBasedOnChangesInCoreConfigOrIfTenantListChanged(true);
+            }
+            Set<AppIdentifier> apps = new HashSet<>();
+            for (Map.Entry<AppIdentifier, Set<String>> named : appsNamed.entrySet()) {
+                // only where a core publishes it: on the database the app's enabled features are stored in
+                try {
+                    Storage storage = StorageLayer.getStorage(named.getKey().getAsPublicTenantIdentifier(), main);
+                    if (named.getValue().contains(storage.getUserPoolId())) {
+                        apps.add(named.getKey());
+                    }
+                } catch (TenantOrAppNotFoundException e) {
+                    // not an app of this core (deleted meanwhile, or never one)
+                }
             }
             if (!userPools.isEmpty()) {
                 for (TenantConfig tenant : MultitenancyHelper.getInstance(main).getAllTenants()) {

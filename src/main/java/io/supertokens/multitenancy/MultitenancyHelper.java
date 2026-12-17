@@ -60,6 +60,13 @@ public class MultitenancyHelper extends ResourceDistributor.SingletonResource {
     // to check if the CUD is present in the DB or not, while processing the requests.
     private volatile Set<String> dangerous_allCUDsFromDb = new HashSet<>();
 
+    // Apps for which the last load could not create every per-app resource (enabled features, signing keys). The
+    // usual reason: the app is in the base storage but not yet in its own storage, where its keys refer to it; the
+    // core that creates an app writes the two one after the other, and a refresh here can fall in between. Nothing
+    // in the tenant list changes afterwards, so a refresh that finds no change retries these apps, and only these.
+    // Read and written with the resource distributor lock held.
+    private Set<AppIdentifier> appsWithResourcesNotLoaded = new HashSet<>();
+
     private MultitenancyHelper(Main main) throws StorageQueryException {
         this.main = main;
         TenantConfig[] allTenantsFromDb = getAllTenantsFromDb();
@@ -163,6 +170,12 @@ public class MultitenancyHelper extends ResourceDistributor.SingletonResource {
                     this.dangerous_allCUDsFromDb = buildCUDSet(tenantsFromDb);
                     this.tenantConfigs = filteredTenantsFromDb;
                     if (tenantsThatChanged.size() == 0 && sameNumberOfTenants) {
+                        if (reloadAllResources && !this.appsWithResourcesNotLoaded.isEmpty()) {
+                            // with nothing changed, these loads keep every resource that exists and create only
+                            // the missing ones
+                            loadFeatureFlag(tenantsThatChanged);
+                            loadSigningKeys(tenantsThatChanged);
+                        }
                         return tenantsThatChanged;
                     }
 
@@ -408,6 +421,33 @@ public class MultitenancyHelper extends ResourceDistributor.SingletonResource {
         SAMLCertificate.loadForAllTenants(main, apps, tenantsThatChanged);
         JWTSigningKey.loadForAllTenants(main, apps, tenantsThatChanged);
         SigningKeys.loadForAllTenants(main, apps, tenantsThatChanged);
+        rememberAppsWithResourcesNotLoaded(apps);
+    }
+
+    // The loaders above (and loadFeatureFlag, which every caller runs before them) log a resource they cannot
+    // create and go on with the other apps, so what is missing is looked up afterwards.
+    private void rememberAppsWithResourcesNotLoaded(List<AppIdentifier> apps) {
+        try {
+            main.getResourceDistributor().withResourceDistributorLock(() -> {
+                Set<AppIdentifier> notLoaded = new HashSet<>();
+                for (AppIdentifier app : apps) {
+                    try {
+                        FeatureFlag.getInstance(main, app);
+                        AccessTokenSigningKey.getInstance(app, main);
+                        RefreshTokenKey.getInstance(app, main);
+                        SAMLCertificate.getInstance(app, main);
+                        JWTSigningKey.getInstance(app, main);
+                        SigningKeys.getInstance(app, main);
+                    } catch (TenantOrAppNotFoundException e) {
+                        notLoaded.add(app);
+                    }
+                }
+                this.appsWithResourcesNotLoaded = notLoaded;
+                return null;
+            });
+        } catch (ResourceDistributor.FuncException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     public void refreshCronjobs() {

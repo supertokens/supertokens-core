@@ -18,6 +18,7 @@ package io.supertokens.test.multitenant;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
+import io.supertokens.Main;
 import io.supertokens.ProcessState;
 import io.supertokens.config.Config;
 import io.supertokens.featureflag.EE_FEATURES;
@@ -26,6 +27,9 @@ import io.supertokens.multitenancy.Multitenancy;
 import io.supertokens.multitenancy.MultitenancyHelper;
 import io.supertokens.pluginInterface.STORAGE_TYPE;
 import io.supertokens.pluginInterface.multitenancy.*;
+import io.supertokens.session.Session;
+import io.supertokens.session.refreshToken.RefreshTokenKey;
+import io.supertokens.signingkeys.AccessTokenSigningKey;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.test.TestingProcessManager;
 import io.supertokens.test.Utils;
@@ -220,6 +224,43 @@ public class TenantRefreshConsistencyTest {
         assertArrayEquals(new String[]{NEWER_KEY}, Config.getConfig(a1, process.getProcess()).getAPIKeys());
         assertEquals(401, usersCountStatus(process, NEW_KEY));
         assertEquals(200, usersCountStatus(process, NEWER_KEY));
+
+        process.kill();
+        assertNotNull(process.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+    }
+
+    // An app is created in two steps: its config in the base storage, then its row in its own storage. A refresh
+    // that runs between the two (the periodic one, or one caused by another core instance's message) cannot
+    // create the app's signing keys yet, because they refer to that row. The tenant list does not change again
+    // afterwards, so the refreshes that follow must retry what could not be loaded.
+    @Test
+    public void anAppRefreshedBeforeItIsInItsOwnStorageGetsItsSigningKeysAtTheNextRefresh() throws Exception {
+        TestingProcessManager.TestingProcess process = startProcess();
+        if (StorageLayer.getStorage(process.getProcess()).getType() != STORAGE_TYPE.SQL) {
+            return;
+        }
+        Main main = process.getProcess();
+        MultitenancyHelper helper = MultitenancyHelper.getInstance(main);
+        TenantIdentifier app = new TenantIdentifier(null, "early", null);
+        AccessTokenSigningKey keysOfTheBaseApp = AccessTokenSigningKey.getInstance(
+                TenantIdentifier.BASE_TENANT.toAppIdentifier(), main);
+
+        // what a core instance sees while another one is between the two steps
+        StorageLayer.getMultitenancyStorage(main).createTenant(tenantConfig(app, new JsonObject()));
+        helper.refreshTenantsInCoreBasedOnChangesInCoreConfigOrIfTenantListChanged(true);
+        assertNotNull(Config.getConfig(app, main));
+
+        // the second step, then the next refresh: nothing in the tenant list has changed
+        ((MultitenancyStorage) StorageLayer.getStorage(app, main)).addTenantIdInTargetStorage(app);
+        helper.refreshTenantsInCoreBasedOnChangesInCoreConfigOrIfTenantListChanged(true);
+
+        assertNotNull(AccessTokenSigningKey.getInstance(app.toAppIdentifier(), main));
+        assertNotNull(RefreshTokenKey.getInstance(app.toAppIdentifier(), main));
+        assertNotNull(Session.createNewSession(app, StorageLayer.getStorage(app, main), main, "user-id",
+                new JsonObject(), new JsonObject()));
+        // the retry leaves the apps alone that had everything
+        assertSame(keysOfTheBaseApp, AccessTokenSigningKey.getInstance(
+                TenantIdentifier.BASE_TENANT.toAppIdentifier(), main));
 
         process.kill();
         assertNotNull(process.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
