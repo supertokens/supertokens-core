@@ -73,6 +73,9 @@ public class EnabledFeaturesCacheTest {
 
     @Test
     public void aReadThatStartedBeforeAReloadDoesNotReplaceWhatTheReloadCached() throws Exception {
+        // the reload is called directly below; without the listener, no reload of its own (the one after it
+        // connects) can fill the cache in between
+        Utils.setValueInConfig("cache_invalidation_notifications_enabled", "false");
         TestingProcessManager.TestingProcess process = TestingProcessManager.startIsolatedProcess(
                 new String[]{"../"});
         assertNotNull(process.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STARTED));
@@ -84,7 +87,6 @@ public class EnabledFeaturesCacheTest {
 
         Storage storage = StorageLayer.getBaseStorage(main);
         storage.setKeyValue(TenantIdentifier.BASE_TENANT, FEATURE_FLAG_KEY, new KeyValueInfo("[]"));
-        eeFeatureFlag.updateEnabledFeaturesValueReadFromDbTime(-1);
 
         // a storage whose read of the enabled features, on one thread, has its answer but does not hand it over yet
         AtomicReference<Thread> slowReader = new AtomicReference<>();
@@ -108,7 +110,12 @@ public class EnabledFeaturesCacheTest {
         AtomicReference<Exception> readerFailure = new AtomicReference<>();
         Thread reader = new Thread(() -> {
             try {
-                eeFeatureFlag.getEnabledFeatures();
+                // until this thread's read is one that went to the database (anything else that reads the
+                // features meanwhile may have filled the cache first)
+                while (oldValueRead.getCount() > 0) {
+                    eeFeatureFlag.updateEnabledFeaturesValueReadFromDbTime(-1);
+                    eeFeatureFlag.getEnabledFeatures();
+                }
             } catch (Exception e) {
                 readerFailure.set(e);
             }
