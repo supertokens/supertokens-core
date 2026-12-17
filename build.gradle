@@ -27,7 +27,7 @@ java {
     }
 }
 
-version = "12.5.2"
+version = "12.5.3"
 
 repositories {
     mavenCentral()
@@ -86,7 +86,7 @@ dependencies {
     // https://mvnrepository.com/artifact/com.webauthn4j/webauthn4j-core
     implementation group: 'com.webauthn4j', name: 'webauthn4j-core', version: '0.28.6.RELEASE'
 
-    implementation platform("io.opentelemetry.instrumentation:opentelemetry-instrumentation-bom-alpha:2.29.0-alpha")
+    implementation platform("io.opentelemetry.instrumentation:opentelemetry-instrumentation-bom-alpha:2.34.0-alpha")
     //alpha because of jmx-metrics collector
 
     // Open SAML
