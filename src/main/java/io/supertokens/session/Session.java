@@ -66,6 +66,7 @@ import io.supertokens.session.jwt.JWT;
 import io.supertokens.session.refreshToken.RefreshToken;
 import io.supertokens.session.refreshToken.RefreshTokenKey;
 import io.supertokens.signingkeys.SigningKeys;
+import io.supertokens.signingkeys.algorithms.SigningAlgorithm;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.useridmapping.UserIdMapping;
 import io.supertokens.useridmapping.UserIdMappingOptOut;
@@ -98,6 +99,15 @@ public class Session {
     @TestOnly
     public static void setCreateSessionBeforeInsertHook(Runnable hook) {
         createSessionBeforeInsertHook = hook;
+    }
+
+    // Test-only hook fired right after warmSigningMaterial, before the transaction that mints with the warmed
+    // signing keys. Lets a test change the app's config at that exact point. Null in production.
+    private static volatile Runnable afterWarmSigningMaterialHook = null;
+
+    @TestOnly
+    public static void setAfterWarmSigningMaterialHook(Runnable hook) {
+        afterWarmSigningMaterialHook = hook;
     }
 
     // Validates the optional per-mint access token validity override (PLAN-002 decision 11, CDI >= 5.6).
@@ -626,7 +636,8 @@ public class Session {
             SessionSQLStorage sessionStorage = (SessionSQLStorage) StorageUtils.getSessionStorage(storage);
             try {
                 CoreConfig config = Config.getConfig(tenantIdentifier, main);
-                warmSigningMaterial(tenantIdentifier, main);
+                // every mint signs with RS256
+                SigningKeys signingKeys = warmSigningMaterial(tenantIdentifier, main, SigningAlgorithm.RS256);
                 return sessionStorage.startTransaction(con -> {
                     try {
 
@@ -663,14 +674,14 @@ public class Session {
                                         main,
                                         accessToken.sessionHandle,
                                         accessToken.recipeUserId, accessToken.refreshTokenHash1, null,
-                                        sessionInfo.userDataInJWT, accessToken.antiCsrfToken);
+                                        sessionInfo.userDataInJWT, accessToken.antiCsrfToken, signingKeys);
                             } else {
                                 newAccessToken = AccessToken.createNewAccessToken(tenantIdentifier, main,
                                         accessToken.sessionHandle,
                                         accessToken.recipeUserId, accessToken.primaryUserId,
                                         accessToken.refreshTokenHash1, null,
                                         sessionInfo.userDataInJWT, accessToken.antiCsrfToken, null, accessToken.version,
-                                        sessionInfo.useStaticKey);
+                                        sessionInfo.useStaticKey, false, null, signingKeys);
                             }
 
                             return new SessionInformationHolder(
@@ -925,14 +936,15 @@ public class Session {
     private static SessionInformationHolder buildRefreshedSession(TenantIdentifier tenantIdentifier, Main main,
             String sessionHandle, io.supertokens.pluginInterface.session.SessionInfo sessionInfo,
             TokenInfo newRefreshToken, String antiCsrfToken, AccessToken.VERSION accessTokenVersion,
-            boolean useStaticKey, @Nullable Long accessTokenValidity)
+            boolean useStaticKey, @Nullable Long accessTokenValidity, SigningKeys warmedSigningKeys)
             throws StorageQueryException, StorageTransactionLogicException, InvalidKeyException,
             NoSuchAlgorithmException, TenantOrAppNotFoundException, InvalidKeySpecException, SignatureException,
             AccessTokenPayloadError, UnsupportedJWTSigningAlgorithmException {
+        // fresh mint: apply access_token_validity_jitter
         TokenInfo newAccessToken = AccessToken.createNewAccessToken(tenantIdentifier, main, sessionHandle,
                 sessionInfo.recipeUserId, sessionInfo.userId, Utils.hashSHA256(newRefreshToken.token),
                 null, sessionInfo.userDataInJWT, antiCsrfToken, null, accessTokenVersion, useStaticKey,
-                true, accessTokenValidity); // fresh mint: apply access_token_validity_jitter
+                true, accessTokenValidity, warmedSigningKeys);
         TokenInfo idRefreshToken = new TokenInfo(UUID.randomUUID().toString(), newRefreshToken.expiry,
                 newRefreshToken.createdTime);
         return new SessionInformationHolder(
@@ -972,11 +984,29 @@ public class Session {
     // that is due (cold start, dynamic-key rotation window) does its DB round trip here instead of checking
     // out a second connection while the transaction holds the first - which deadlocks the pool once pool-size
     // requests do it concurrently.
-    private static void warmSigningMaterial(TenantIdentifier tenantIdentifier, Main main)
+    //
+    // It takes the algorithm the coming mint signs with, and warms that algorithm's dynamic and static keys,
+    // creating a missing static key here. It returns the SigningKeys it warmed, and the mint inside the
+    // transaction must use that instance: a config change of the app replaces the app's SigningKeys with a new,
+    // empty one, and looking the instance up again would then load from storage inside the transaction.
+    private static SigningKeys warmSigningMaterial(TenantIdentifier tenantIdentifier, Main main,
+                                                   SigningAlgorithm algorithm)
             throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException,
             UnsupportedJWTSigningAlgorithmException {
-        SigningKeys.getInstance(tenantIdentifier.toAppIdentifier(), main).getAllKeys();
+        SigningKeys signingKeys = SigningKeys.getInstance(tenantIdentifier.toAppIdentifier(), main);
+        signingKeys.getAllKeys();
+        if (algorithm != SigningAlgorithm.RS256) {
+            // getAllKeys() covers RS256: it is always a required algorithm
+            signingKeys.getLatestIssuedDynamicKey(algorithm);
+            signingKeys.getStaticKeyForAlgorithm(algorithm);
+        }
         RefreshTokenKey.getInstance(tenantIdentifier.toAppIdentifier(), main).getKey();
+
+        Runnable afterWarm = afterWarmSigningMaterialHook;
+        if (afterWarm != null) {
+            afterWarm.run();
+        }
+        return signingKeys;
     }
 
     private static SessionInformationHolder refreshSessionHelper(
@@ -1001,7 +1031,8 @@ public class Session {
             AuditLogEvent[] refreshEvent = new AuditLogEvent[1];
             try {
                 CoreConfig config = Config.getConfig(tenantIdentifier, main);
-                warmSigningMaterial(tenantIdentifier, main);
+                // every mint signs with RS256
+                SigningKeys signingKeys = warmSigningMaterial(tenantIdentifier, main, SigningAlgorithm.RS256);
                 SessionInformationHolder result = auditStorage.startAuditedTransaction(
                         tenantIdentifier.toAppIdentifier(), con -> {
                     refreshEvent[0] = null;
@@ -1042,7 +1073,7 @@ public class Session {
                                 return withTokenRefreshEvent(main, con, tenantIdentifier, storage,
                                         buildRefreshedSession(tenantIdentifier, main, sessionHandle, sessionInfo,
                                                 newRefreshToken, antiCsrfToken, accessTokenVersion, useStaticKey,
-                                                accessTokenValidity),
+                                                accessTokenValidity, signingKeys),
                                         recordTokenRefreshFor, refreshEvent);
                             }
 
@@ -1066,7 +1097,7 @@ public class Session {
                                 return withTokenRefreshEvent(main, con, tenantIdentifier, storage,
                                         buildRefreshedSession(tenantIdentifier, main, sessionHandle, sessionInfo,
                                                 newRefreshToken, antiCsrfToken, accessTokenVersion, useStaticKey,
-                                                accessTokenValidity),
+                                                accessTokenValidity, signingKeys),
                                         recordTokenRefreshFor, refreshEvent);
                             }
 
@@ -1120,7 +1151,8 @@ public class Session {
                                     Utils.hashSHA256(newRefreshToken.token),
                                     Utils.hashSHA256(refreshToken), sessionInfo.userDataInJWT, antiCsrfToken,
                                     null, accessTokenVersion,
-                                    useStaticKey, true, null); // fresh mint: apply access_token_validity_jitter
+                                    // fresh mint: apply access_token_validity_jitter
+                                    useStaticKey, true, null, signingKeys);
 
                             TokenInfo idRefreshToken = new TokenInfo(UUID.randomUUID().toString(),
                                     newRefreshToken.expiry, newRefreshToken.createdTime);

@@ -17,14 +17,18 @@
 package io.supertokens.test.oauth;
 
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import io.supertokens.Main;
 import io.supertokens.ProcessState;
 import io.supertokens.featureflag.EE_FEATURES;
 import io.supertokens.featureflag.FeatureFlagTestContent;
 import io.supertokens.inmemorydb.ConnectionPool;
+import io.supertokens.multitenancy.MultitenancyHelper;
 import io.supertokens.oauth.HttpRequestForOAuthProvider;
 import io.supertokens.oauth.OAuth;
+import io.supertokens.pluginInterface.jwt.JWTSigningKeyInfo;
 import io.supertokens.pluginInterface.multitenancy.AppIdentifier;
+import io.supertokens.pluginInterface.multitenancy.TenantConfig;
 import io.supertokens.pluginInterface.oauth.OAuthStorage;
 import io.supertokens.session.Session;
 import io.supertokens.signingkeys.JWTSigningKey;
@@ -40,11 +44,15 @@ import org.junit.Test;
 import org.junit.rules.TestRule;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.*;
 
@@ -429,6 +437,104 @@ public class OAuthRefreshConnectionOwnershipTest {
         } finally {
             OAuth.doOAuthProxyFormPOSTTestHook = null;
             ConnectionPool.stopBorrowTracking();
+        }
+
+        process.kill();
+        assertNotNull(process.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+    }
+
+    /**
+     * Config change mid-request, static signing key: the app's {@code SigningKeys} is replaced by a new, empty one
+     * while the handler's transaction is open. The handler must go on with the instance it warmed, instead of
+     * looking the app's instance up again and loading its keys on a second connection.
+     */
+    @Test
+    public void nonRotatingRefresh_signingKeysReplacedDuringProviderCall_staticKey() throws Exception {
+        refreshWhileTheSigningKeysAreReplacedDuringTheProviderCall(false);
+    }
+
+    /** The same with a dynamic signing key. */
+    @Test
+    public void nonRotatingRefresh_signingKeysReplacedDuringProviderCall_dynamicKey() throws Exception {
+        refreshWhileTheSigningKeysAreReplacedDuringTheProviderCall(true);
+    }
+
+    private void refreshWhileTheSigningKeysAreReplacedDuringTheProviderCall(boolean useDynamicKey)
+            throws Exception {
+        String[] args = {"../"};
+        TestingProcessManager.TestingProcess process = TestingProcessManager.start(args);
+        assertNotNull(process.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STARTED));
+
+        // The borrow gauge instruments the in-memory pool only; on another storage it would read 0.
+        if (!StorageLayer.isInMemDb(process.getProcess())) {
+            return;
+        }
+        FeatureFlagTestContent.getInstance(process.getProcess())
+                .setKeyValue(FeatureFlagTestContent.ENABLED_FEATURES, new EE_FEATURES[]{EE_FEATURES.OAUTH});
+
+        Main main = process.getProcess();
+        AppIdentifier appIdentifier = process.getAppForTesting().toAppIdentifier();
+        seedStorage(main, appIdentifier, true /* warm signing keys */);
+
+        JsonObject body = refreshRequestBody();
+        if (useDynamicKey) {
+            body.addProperty("useStaticSigningKey", false);
+        }
+
+        // The keys the app has before the request: the handler's warm-up can load no others.
+        SigningKeys signingKeysBefore = SigningKeys.getInstance(appIdentifier, main);
+        Set<String> kidsBefore = new HashSet<>();
+        for (JWTSigningKeyInfo key : signingKeysBefore.getAllKeys()) {
+            kidsBefore.add(key.keyId);
+        }
+        // loadForAllTenants drops the instance of every app it is not given, so it is given all of them
+        List<AppIdentifier> apps = new ArrayList<>();
+        for (TenantConfig tenant : MultitenancyHelper.getInstance(main).getAllTenants()) {
+            AppIdentifier app = tenant.tenantIdentifier.toAppIdentifier();
+            if (!apps.contains(app)) {
+                apps.add(app);
+            }
+        }
+
+        AtomicInteger replacements = new AtomicInteger();
+        OAuth.DoOAuthProxyFormPOSTTestHook stub = providerStub();
+        OAuth.doOAuthProxyFormPOSTTestHook = (path, proxyToAdmin, formFields) -> {
+            if (path.equals("/oauth2/token")) {
+                // What a config change of the app does to its signing keys, at the point where the handler holds
+                // its transaction connection and has yet to sign: nothing is cached in the new instance.
+                SigningKeys.loadForAllTenants(main, apps, List.of(appIdentifier.getAsPublicTenantIdentifier()));
+                replacements.incrementAndGet();
+            }
+            return stub.handle(path, proxyToAdmin, formFields);
+        };
+        // Warn mode for the nested-acquisition guard: in its default throwing mode a nested read would fail the
+        // request instead of showing up in the peak.
+        ConnectionPool.setThrowOnNestedAcquisition(false);
+        try {
+            ConnectionPool.startBorrowTracking(false);
+            JsonObject response = OAuthAPIHelper.token(main, body);
+            ConnectionPool.stopBorrowTracking();
+
+            assertEquals("OK", response.get("status").getAsString());
+            assertEquals("the provider stub must have replaced the signing keys during the exchange", 1,
+                    replacements.get());
+            assertNotSame(signingKeysBefore, SigningKeys.getInstance(appIdentifier, main));
+
+            int peak = ConnectionPool.getPeakConcurrentConnectionsPerThread();
+            assertEquals("signing after the app's signing keys were replaced must not load them from storage while"
+                    + " the transaction connection is held (peak was " + peak + ")", 1, peak);
+
+            // the access token is signed with a key the warm-up loaded, of the kind that was asked for
+            String header = response.get("access_token").getAsString().split("\\.")[0];
+            String kid = new JsonParser().parse(new String(Base64.getUrlDecoder().decode(header),
+                    StandardCharsets.UTF_8)).getAsJsonObject().get("kid").getAsString();
+            assertTrue("the access token is signed with " + kid + ", which is none of the keys the app had before"
+                    + " the request: " + kidsBefore, kidsBefore.contains(kid));
+            assertTrue(kid, kid.startsWith(useDynamicKey ? "d-" : "s-"));
+        } finally {
+            OAuth.doOAuthProxyFormPOSTTestHook = null;
+            ConnectionPool.stopBorrowTracking();
+            ConnectionPool.setThrowOnNestedAcquisition(true);
         }
 
         process.kill();

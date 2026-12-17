@@ -37,6 +37,7 @@ import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoun
 import io.supertokens.signingkeys.JWTSigningKey;
 import io.supertokens.signingkeys.SigningKeys;
 import io.supertokens.signingkeys.SigningKeys.KeyInfo;
+import io.supertokens.signingkeys.algorithms.SigningAlgorithm;
 
 import javax.crypto.*;
 import javax.crypto.spec.GCMParameterSpec;
@@ -403,6 +404,10 @@ public class Utils {
 
                 JsonArray jwtSigningPublicKeyListJSON = new JsonArray();
                 for (KeyInfo keyInfo : keys) {
+                    if (keyInfo.getSigningAlgorithm() != SigningAlgorithm.RS256) {
+                        // these fields predate every other algorithm, and their readers expect RSA keys
+                        continue;
+                    }
                     JsonObject keyJSON = new JsonObject();
                     keyJSON.addProperty("publicKey", new PubPriKey(keyInfo.value).publicKey);
                     keyJSON.addProperty("expiryTime", keyInfo.expiryTime);

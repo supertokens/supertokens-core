@@ -38,6 +38,24 @@ core_config_version: 0
 # access_token_dynamic_signing_key_update_interval:
 
 
+# (DIFFERENT_ACROSS_APPS | OPTIONAL | Default: "RS256"). The algorithm the core signs session access tokens with, for
+# requests using CDI 5.9 or newer. Values are "RS256" | "ES256" | "Ed25519" | "Falcon-R3" (round-3 Falcon-512, a
+# pre-standard post-quantum algorithm that may be deprecated once FN-DSA is final). Requests using older CDI versions
+# always get RS256.
+# Set a value other than "RS256" only once every core instance that uses this database runs a version that has this
+# setting.
+# access_token_signing_algorithm:
+
+
+# (DIFFERENT_ACROSS_APPS | OPTIONAL | Default: "RS256"). The algorithm the core signs OAuth provider access and ID
+# tokens with, for requests using CDI 5.9 or newer. Values are "RS256" | "ES256" | "Ed25519" | "Falcon-R3" (round-3
+# Falcon-512, a pre-standard post-quantum algorithm that may be deprecated once FN-DSA is final). Requests using older
+# CDI versions always get RS256.
+# Set a value other than "RS256" only once every core instance that uses this database runs a version that has this
+# setting.
+# oauth_token_signing_algorithm:
+
+
 # (DIFFERENT_ACROSS_APPS | OPTIONAL | Default: 144000) double value. Time in mins for how long a refresh token is valid
 # for.
 # refresh_token_validity:

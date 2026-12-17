@@ -26,11 +26,13 @@ import com.google.gson.JsonObject;
 import io.supertokens.Main;
 import io.supertokens.cliOptions.CLIOptions;
 import io.supertokens.config.annotations.*;
+import io.supertokens.jwt.exceptions.UnsupportedJWTSigningAlgorithmException;
 import io.supertokens.pluginInterface.ConfigFieldInfo;
 import io.supertokens.pluginInterface.LOG_LEVEL;
 import io.supertokens.pluginInterface.exceptions.InvalidConfigException;
 import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
 import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoundException;
+import io.supertokens.signingkeys.algorithms.SigningAlgorithm;
 import io.supertokens.utils.SemVer;
 import io.supertokens.webserver.Utils;
 import io.supertokens.webserver.WebserverAPI;
@@ -249,6 +251,28 @@ public class CoreConfig {
     @JsonAlias({"access_token_dynamic_signing_key_update_interval", "access_token_signing_key_update_interval"})
     @ConfigDescription("Time in hours for how frequently the dynamic signing key will change. [Default: 168 (1 week)]")
     private double access_token_dynamic_signing_key_update_interval = 168; // in hours
+
+    @EnvName("ACCESS_TOKEN_SIGNING_ALGORITHM")
+    @NotConflictingInApp
+    @JsonProperty
+    @ConfigDescription(
+            "The algorithm the core signs session access tokens with, for requests using CDI 5.9 or newer. Values " +
+                    "are \"RS256\" | \"ES256\" | \"Ed25519\" | \"Falcon-R3\" (round-3 Falcon-512, a " +
+                    "pre-standard post-quantum algorithm that may be deprecated once FN-DSA is final). Requests " +
+                    "using older CDI versions always get RS256. (Default: RS256)")
+    @EnumProperty({"RS256", "ES256", "Ed25519", "Falcon-R3"})
+    private String access_token_signing_algorithm = "RS256";
+
+    @EnvName("OAUTH_TOKEN_SIGNING_ALGORITHM")
+    @NotConflictingInApp
+    @JsonProperty
+    @ConfigDescription(
+            "The algorithm the core signs OAuth provider access and ID tokens with, for requests using CDI 5.9 or " +
+                    "newer. Values are \"RS256\" | \"ES256\" | \"Ed25519\" | \"Falcon-R3\" (round-3 " +
+                    "Falcon-512, a pre-standard post-quantum algorithm that may be deprecated once FN-DSA is " +
+                    "final). Requests using older CDI versions always get RS256. (Default: RS256)")
+    @EnumProperty({"RS256", "ES256", "Ed25519", "Falcon-R3"})
+    private String oauth_token_signing_algorithm = "RS256";
 
     @EnvName("SUPERTOKENS_PORT")
     @ConfigYamlOnly
@@ -922,6 +946,23 @@ public class CoreConfig {
         return (long) (access_token_dynamic_signing_key_update_interval * 3600 * 1000);
     }
 
+    public SigningAlgorithm getAccessTokenSigningAlgorithm() {
+        return signingAlgorithmFromSetting(access_token_signing_algorithm);
+    }
+
+    public SigningAlgorithm getOAuthTokenSigningAlgorithm() {
+        return signingAlgorithmFromSetting(oauth_token_signing_algorithm);
+    }
+
+    private static SigningAlgorithm signingAlgorithmFromSetting(String value) {
+        try {
+            return SigningAlgorithm.fromName(value);
+        } catch (UnsupportedJWTSigningAlgorithmException e) {
+            // normalizeAndValidate only lets the four names through
+            throw new IllegalStateException(e);
+        }
+    }
+
     public String[] getAPIKeys() {
         if (api_keys == null) {
             return null;
@@ -1493,6 +1534,10 @@ public class CoreConfig {
         if (recent_token_reuse_behaviour != null) {
             recent_token_reuse_behaviour = recent_token_reuse_behaviour.trim().toUpperCase();
         }
+
+        // the canonical spelling, which toUpperCase() would not give for Ed25519 and Falcon-R3
+        access_token_signing_algorithm = signingAlgorithmFromSetting(access_token_signing_algorithm).getName();
+        oauth_token_signing_algorithm = signingAlgorithmFromSetting(oauth_token_signing_algorithm).getName();
 
         { // info_log_path
             if (info_log_path == null || info_log_path.equalsIgnoreCase("null")) {

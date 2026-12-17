@@ -9,6 +9,7 @@ import io.supertokens.oauth.HttpRequestForOAuthProvider;
 import io.supertokens.oauth.OAuth;
 import io.supertokens.pluginInterface.RECIPE_ID;
 import io.supertokens.pluginInterface.Storage;
+import io.supertokens.oauth.exceptions.OAuthAPIException;
 import io.supertokens.pluginInterface.oauth.exception.OAuthClientNotFoundException;
 import io.supertokens.pluginInterface.StorageUtils;
 import io.supertokens.pluginInterface.exceptions.InvalidConfigException;
@@ -170,7 +171,14 @@ public class RevokeOAuthTokenAPI extends WebserverAPI {
                 }
             } else {
                 // revoking access token
-                OAuth.revokeAccessToken(main, appIdentifier, storage, token);
+                try {
+                    OAuth.revokeAccessToken(main, appIdentifier, storage, token);
+                } catch (OAuthAPIException e) {
+                    // the token's key is not loaded on this instance yet: the caller retries, and must not read
+                    // OK for a token that was not revoked
+                    OAuthProxyHelper.handleOAuthAPIException(resp, e);
+                    return;
+                }
 
                 JsonObject response = new JsonObject();
                 response.addProperty("status", "OK");

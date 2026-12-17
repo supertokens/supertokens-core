@@ -12,6 +12,27 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Nothing uses them yet: the tokens the core issues, its JWKS and its APIs are unchanged.
 - `org.bouncycastle:bcprov-jdk18on` 1.85 is now a direct dependency. The jar was already shipped, as a dependency of
   `webauthn4j-core` and `opensaml`.
+- Adds the settings `access_token_signing_algorithm` and `oauth_token_signing_algorithm` (`RS256` by default, `ES256`,
+  `Ed25519` or `Falcon-R3`), which can be set per app. They take effect on the tokens the core issues with CDI 5.9, in
+  the same release: until then every token is still signed with RS256. An app that sets one of them to another
+  algorithm gets signing keys of that algorithm next to its RS256 ones, published in its JWKS, and the core verifies
+  tokens signed with a key of any of the four algorithms. Apps that leave both settings at `RS256` get the same keys
+  and the same JWKS as before.
+- `/recipe/oauth/token/revoke` can answer `OAUTH_ERROR` with `temporarily_unavailable` (`statusCode` 503) for an
+  `ES256`, `Ed25519` or `Falcon-R3` access token whose key this core instance hasn't loaded yet. This applies on every
+  CDI version; callers retry after a few seconds.
+- `/.well-known/jwks.json` and `/recipe/jwt/jwks` re-read an app's signing keys from the database at most every 30
+  seconds, so that a key created on another core instance shows up. While the database fails, they serve the keys the
+  instance has in memory and log an error, also when the next dynamic signing key is due (before, they answered with
+  a 500 in that case), and read the database at most once per 30 seconds.
+- A static RS256 signing key row whose content is not an RSA key is skipped, and a new static RS256 key is created
+  for the app.
+
+### Migration
+
+No database migration. Set `access_token_signing_algorithm` or `oauth_token_signing_algorithm` to a value other than
+`RS256` only once every core instance that uses the database runs this version or a later one. That includes rolling
+upgrades: finish the upgrade first. Apps that leave both at `RS256` are not affected.
 
 ## [12.5.2]
 
