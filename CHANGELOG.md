@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [12.5.3]
+
+- Non-rotating OAuth refreshes (`POST /recipe/oauth/token`) no longer keep a lock entry for every refresh token
+  they were called with: a token's entry is removed when the last request for it ends.
+
 ## [12.5.2]
 
 - Non-rotating OAuth refreshes (`POST /recipe/oauth/token`) of one token: identical requests in flight at the same
