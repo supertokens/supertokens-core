@@ -34,9 +34,12 @@ import io.supertokens.pluginInterface.jwt.JWTSigningKeyInfo;
 import io.supertokens.pluginInterface.jwt.sqlstorage.JWTRecipeSQLStorage;
 import io.supertokens.pluginInterface.multitenancy.*;
 import io.supertokens.pluginInterface.session.sqlStorage.SessionSQLStorage;
+import io.supertokens.pluginInterface.sqlStorage.SQLStorage;
 import io.supertokens.signingkeys.AccessTokenSigningKey;
 import io.supertokens.signingkeys.FalconPairChecks;
+import io.supertokens.signingkeys.JWTSigningKey;
 import io.supertokens.signingkeys.SigningKeys;
+import io.supertokens.signingkeys.TokenVerifier;
 import io.supertokens.signingkeys.algorithms.SigningAlgorithm;
 import io.supertokens.signingkeys.algorithms.SigningKeyPair;
 import io.supertokens.signingkeys.algorithms.SigningOperationCounters;
@@ -48,6 +51,8 @@ import io.supertokens.test.httpRequest.HttpRequestForTesting;
 import org.junit.*;
 import org.junit.rules.TestRule;
 
+import java.sql.Connection;
+import java.sql.Statement;
 import java.util.*;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -1052,6 +1057,88 @@ public class SigningKeysPerAlgorithmTest {
         assertEquals(1, keys.getJWKS().stream().filter(jwk -> jwk.get("kty").getAsString().equals("OKP")).count());
         // the app's settings don't name the algorithm: no static key was made for it
         assertTrue(staticKidsOf(keys, SigningAlgorithm.ED25519).isEmpty());
+
+        stop(process);
+    }
+
+    @Test
+    public void testAnUnusableRS256StaticRowIsReplacedAtLoad() throws Exception {
+        TestingProcess process = start();
+        if (!StorageLayer.getStorage(process.getProcess()).getClass().getName().contains("inmemorydb")) {
+            return; // the statement below uses the in-memory database's table name
+        }
+        setAlgorithmsOfApp(process, "RS256", "RS256");
+        keys(process).getAllKeys();
+        List<JWTSigningKeyInfo> rows = staticRows(process);
+        assertEquals(1, rows.size());
+        String brokenKid = rows.get(0).keyId;
+
+        // the app's only RS256 static row no longer parses
+        SQLStorage storage = (SQLStorage) StorageLayer.getStorage(process.getProcess());
+        storage.startTransaction(con -> {
+            try (Statement st = ((Connection) con.getConnection()).createStatement()) {
+                assertEquals(1, st.executeUpdate(
+                        "UPDATE jwt_signing_keys SET key_string = 'AAAA|AAAA' WHERE app_id = '" + appId + "'"));
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+            storage.commitTransaction(con);
+            return null;
+        });
+
+        // the next load of the static keys counts it as missing, and creates its replacement
+        SigningKeys keys = keys(process);
+        SigningKeys.setThrottledReloadIntervalMS(-1L);
+        assertTrue(keys.reloadIfStale());
+
+        List<String> rsaKids = staticKidsOf(keys, SigningAlgorithm.RS256);
+        assertEquals(1, rsaKids.size());
+        assertNotEquals(brokenKid, rsaKids.get(0));
+        assertEquals(2, staticRows(process).size());
+        assertNull(keys.getVerificationKey(brokenKid));
+        assertEquals(rsaKids.get(0),
+                keys.getStaticKeyForAlgorithm(JWTSigningKey.SupportedAlgorithms.RS256).keyId);
+        assertEquals(rsaKids.get(0), keys.getStaticKeyForAlgorithm(SigningAlgorithm.RS256).keyId);
+
+        // a mint with the static key uses the replacement
+        String jwt = JWTSigningFunctions.createJWTToken(app(process), process.getProcess(), "RS256",
+                new JsonObject(), "http://localhost", 3600, false);
+        String header = new String(Base64.getUrlDecoder().decode(jwt.split("\\.")[0]));
+        assertTrue(header, header.contains("\"" + rsaKids.get(0) + "\""));
+
+        // later loads replace nothing more
+        assertTrue(keys.reloadIfStale());
+        rebuildKeyResources(process);
+        assertEquals(rsaKids, staticKidsOf(keys(process), SigningAlgorithm.RS256));
+        assertEquals(2, staticRows(process).size());
+
+        stop(process);
+    }
+
+    @Test
+    public void testADeletedAppLeavesNoPerAppRecordBehind() throws Exception {
+        TestingProcess process = start();
+        if (!isSQL(process)) {
+            return;
+        }
+        Main main = process.getProcess();
+        // creating the first ES256 static key takes the app's first-key lock
+        setAlgorithmsOfApp(process, "ES256", "RS256");
+        AppIdentifier app = app(process);
+        assertEquals(1, staticKidsOf(keys(process), SigningAlgorithm.ES256).size());
+        // and reading the app's rejection counts creates them, as its first rejected token does
+        assertEquals(0, TokenVerifier.getRejectionCount(main, app));
+        assertTrue(JWTSigningKey.getAppsWithFirstKeyLock(main).contains(app));
+        assertTrue(TokenVerifier.getAppsWithCounts(main).contains(app));
+
+        // a change to the app's settings keeps both
+        setAlgorithmsOfApp(process, "ES256", "Ed25519");
+        assertTrue(JWTSigningKey.getAppsWithFirstKeyLock(main).contains(app));
+        assertTrue(TokenVerifier.getAppsWithCounts(main).contains(app));
+
+        Multitenancy.deleteApp(app, main);
+        assertFalse(JWTSigningKey.getAppsWithFirstKeyLock(main).contains(app));
+        assertFalse(TokenVerifier.getAppsWithCounts(main).contains(app));
 
         stop(process);
     }

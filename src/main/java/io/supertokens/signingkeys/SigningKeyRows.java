@@ -143,9 +143,23 @@ final class SigningKeyRows {
         return read(main, appIdentifier, kid, algorithm, value, value, falconPairChecks);
     }
 
+    /**
+     * Whether a static row holds a usable RS256 key: the same decision {@link #readStaticRow} makes for it, for the
+     * transaction that creates the RS256 static key. One WARN if the row says RS256 and its material is no such key.
+     */
+    static boolean isUsableRS256StaticRow(Main main, AppIdentifier appIdentifier, String kid, String algorithmName,
+                                          String value) {
+        if (!SigningAlgorithm.RS256.getName().equalsIgnoreCase(algorithmName)) {
+            return false;
+        }
+        // only Falcon rows need the pair check record
+        return read(main, appIdentifier, kid, SigningAlgorithm.RS256, value, value, null) != null;
+    }
+
     @Nullable
     private static UsableRow read(Main main, AppIdentifier appIdentifier, String kid, SigningAlgorithm algorithm,
-                                  String value, String stored, FalconPairChecks.Load falconPairChecks) {
+                                  String value, String stored,
+                                  @Nullable FalconPairChecks.Load falconPairChecks) {
         SigningKeyPair keyPair;
         try {
             keyPair = algorithm.parseKeyPair(value);

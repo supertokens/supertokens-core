@@ -45,8 +45,10 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 import io.supertokens.auditlog.UnauditedTransaction;
@@ -101,6 +103,14 @@ public class JWTSigningKey extends ResourceDistributor.SingletonResource {
             }
         }
         main.getResourceDistributor().replaceResourcesWithResourceKey(RESOURCE_KEY, newResources);
+
+        // an app that is gone keeps no lock
+        synchronized (FIRST_KEY_LOCKS) {
+            Map<AppIdentifier, ReentrantLock> locks = FIRST_KEY_LOCKS.get(main);
+            if (locks != null) {
+                locks.keySet().retainAll(new HashSet<>(apps));
+            }
+        }
     }
 
     public enum SupportedAlgorithms {
@@ -144,12 +154,22 @@ public class JWTSigningKey extends ResourceDistributor.SingletonResource {
     // One lock per app in this JVM, for creating the first static key of an algorithm other than RS256. The
     // storage lock taken in that transaction serialises it across core instances; this one covers the in-memory
     // storage. Lock order: SigningKeys' refresh lock, this lock, the transaction's connection, the storage lock.
+    // It is not a field of this resource, which a change to the app's settings replaces: two instances of it can
+    // then be in use at once. loadForAllTenants drops the lock of an app that is gone.
     private static final Map<Main, Map<AppIdentifier, ReentrantLock>> FIRST_KEY_LOCKS = new WeakHashMap<>();
 
     private static ReentrantLock firstKeyLock(Main main, AppIdentifier appIdentifier) {
         synchronized (FIRST_KEY_LOCKS) {
             return FIRST_KEY_LOCKS.computeIfAbsent(main, m -> new HashMap<>())
                     .computeIfAbsent(appIdentifier, a -> new ReentrantLock());
+        }
+    }
+
+    @TestOnly
+    public static Set<AppIdentifier> getAppsWithFirstKeyLock(Main main) {
+        synchronized (FIRST_KEY_LOCKS) {
+            Map<AppIdentifier, ReentrantLock> locks = FIRST_KEY_LOCKS.get(main);
+            return locks == null ? new HashSet<>() : new HashSet<>(locks.keySet());
         }
     }
 
@@ -284,7 +304,8 @@ public class JWTSigningKey extends ResourceDistributor.SingletonResource {
      * @throws StorageTransactionLogicException        If there is an error interacting with the database
      *
      * <p>
-     * RS256 keeps the path it always had. The first key of another algorithm must never be created twice, so its
+     * RS256 keeps the path it always had, except that a row whose material is no RS256 key counts as missing, as for
+     * the other algorithms. The first key of another algorithm must never be created twice, so its
      * transaction first reads the dynamic keys, where the postgresql plugin takes a blocking lock per app, then
      * reads the static keys again and inserts only if the algorithm still has no usable key. A per-app lock in this
      * JVM does the same for the in-memory storage.
@@ -375,12 +396,14 @@ public class JWTSigningKey extends ResourceDistributor.SingletonResource {
                     List<JWTSigningKeyInfo> keysFromStorage = sqlStorage.getJWTSigningKeys_Transaction(appIdentifier,
                             con);
 
-                    // Loop through the keys and find the first one for the algorithm, if the list is empty a new
-                    // key
-                    // will be created after the loop
+                    // Loop through the keys and find the first usable one for the algorithm, if there is none a
+                    // new key will be created after the loop. A row that can't be used counts as missing here as
+                    // it does in the cache (see SigningKeyRows): otherwise this would hand out a key the cache
+                    // has skipped, and its replacement would never be created.
                     for (int i = 0; i < keysFromStorage.size(); i++) {
                         JWTSigningKeyInfo currentKey = keysFromStorage.get(i);
-                        if (algorithm.equalsString(currentKey.algorithm)) {
+                        if (SigningKeyRows.isUsableRS256StaticRow(main, appIdentifier, currentKey.keyId,
+                                currentKey.algorithm, currentKey.keyString)) {
                             keyInfo = currentKey;
                             break;
                         }

@@ -21,6 +21,41 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `/recipe/oauth/token/revoke` can answer `OAUTH_ERROR` with `temporarily_unavailable` (`statusCode` 503) for an
   `ES256`, `Ed25519` or `Falcon-R3` access token whose key this core instance hasn't loaded yet. This applies on every
   CDI version; callers retry after a few seconds.
+- `/.well-known/jwks.json` and `/recipe/jwt/jwks` re-read an app's signing keys from the database at most every 30
+  seconds, so that a key created on another core instance shows up. If that read fails, they serve the keys the
+  instance has in memory, as before, and log an error.
+- A static RS256 signing key row whose content is not an RSA key is skipped, and a new static RS256 key is created
+  for the app.
+
+### Migration
+
+No database migration, but the two new settings are not compatible with older cores. Apps that leave both at `RS256`
+are not affected.
+
+- Set `access_token_signing_algorithm` or `oauth_token_signing_algorithm` to another algorithm only once every core
+  instance that uses the database runs this version or a later one. That includes rolling upgrades: finish the
+  upgrade first.
+- An app that has set one of them gets signing keys that older cores can't read. An older core on the same database
+  then answers `/.well-known/jwks.json` and `/recipe/jwt/jwks` with a 500 for that app, and fails to create and
+  refresh its sessions once the newest dynamic key is one of the new ones.
+- So before running an older core on the database again (a downgrade or a rollback), set both settings back to
+  `RS256` for every app, then remove the rows this query lists (PostgreSQL). It uses the default table names; add the
+  schema and the table name prefix if they are configured.
+
+  ```sql
+  SELECT 'static' AS kind, app_id, algorithm, key_id FROM jwt_signing_keys
+   WHERE upper(algorithm) <> 'RS256'
+  UNION ALL
+  SELECT 'dynamic', app_id, split_part(value, ':', 1), 'd-' || created_at_time
+    FROM session_access_token_signing_keys WHERE position(':' in value) > 0;
+  ```
+
+  - `dynamic` rows expire by themselves once both settings are back at `RS256`: after
+    `access_token_dynamic_signing_key_update_interval` plus twice `access_token_validity`, and the cleanup job that
+    removes them runs every 24 hours. Deleting them instead is faster, but tokens signed with them stop verifying.
+  - `static` rows are never removed by the core: delete them (`DELETE FROM jwt_signing_keys WHERE
+    upper(algorithm) <> 'RS256'`). Tokens signed with them stop verifying.
+  - The downgrade is safe when the query returns nothing.
 
 ## [12.5.2]
 

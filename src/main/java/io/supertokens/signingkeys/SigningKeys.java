@@ -65,6 +65,9 @@ public class SigningKeys extends ResourceDistributor.SingletonResource {
 
     // When either cache was last loaded from storage. Every load counts. See reloadIfStale.
     private volatile long lastLoadTime = 0;
+    // When a throttled reload last failed on storage. The next one waits for the throttle interval too, so that a
+    // storage that fails is read at most once per interval, as one that works.
+    private volatile long lastFailedThrottledReloadTime = 0;
     private static final long DEFAULT_THROTTLED_RELOAD_INTERVAL_MS = 30000;
     private static volatile long throttledReloadIntervalMS = DEFAULT_THROTTLED_RELOAD_INTERVAL_MS;
 
@@ -111,6 +114,7 @@ public class SigningKeys extends ResourceDistributor.SingletonResource {
             }
         }
         main.getResourceDistributor().replaceResourcesWithResourceKey(RESOURCE_KEY, newResources);
+        TokenVerifier.forgetAppsOtherThan(main, apps);
     }
 
     private SigningKeys(AppIdentifier appIdentifier, Main main) {
@@ -613,26 +617,61 @@ public class SigningKeys extends ResourceDistributor.SingletonResource {
      * state stays storage-free. It must not be called while holding a storage connection.
      * </p>
      *
+     * <p>
+     * A reload that fails on storage is thrown to the caller that ran it, and leaves the caches as they were. It
+     * counts for the throttle like a load: the calls of the next interval don't read storage, and return false.
+     * </p>
+     *
      * @return whether this call reloaded the caches
      */
     public boolean reloadIfStale()
             throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException,
             UnsupportedJWTSigningAlgorithmException {
-        if (System.currentTimeMillis() - this.lastLoadTime <= throttledReloadIntervalMS) {
+        if (!isThrottledReloadDue()) {
             return false;
         }
         if (!refreshLock.tryLock()) {
             return false;
         }
         try {
-            if (System.currentTimeMillis() - this.lastLoadTime <= throttledReloadIntervalMS) {
-                // another thread reloaded between the check and the lock
+            if (!isThrottledReloadDue()) {
+                // another thread reloaded, or failed to, between the check and the lock
                 return false;
             }
-            loadBothCachesLocked(Collections.emptyList());
+            try {
+                loadBothCachesLocked(Collections.emptyList());
+            } catch (StorageQueryException | StorageTransactionLogicException | RuntimeException e) {
+                this.lastFailedThrottledReloadTime = System.currentTimeMillis();
+                throw e;
+            }
             return true;
         } finally {
             refreshLock.unlock();
+        }
+    }
+
+    private boolean isThrottledReloadDue() {
+        return System.currentTimeMillis() - Math.max(this.lastLoadTime, this.lastFailedThrottledReloadTime)
+                > throttledReloadIntervalMS;
+    }
+
+    // The JWKS must not depend on storage while this instance has keys to serve: backend SDKs fetch it to verify
+    // tokens without calling the core. So its reload is best effort. Only an instance with nothing cached reports
+    // the failure, since it has no key to serve.
+    private void reloadIfStaleOrServeCachedKeys()
+            throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException,
+            UnsupportedJWTSigningAlgorithmException {
+        try {
+            reloadIfStale();
+        } catch (StorageQueryException | StorageTransactionLogicException e) {
+            if (this.dynamicKeys == null || this.staticKeys == null) {
+                throw e;
+            }
+            Logging.error(main, appIdentifier.getAsPublicTenantIdentifier(),
+                    "Could not reload the signing keys from storage for the JWKS. Serving the keys this instance "
+                            + "has cached, and trying again in " + (throttledReloadIntervalMS / 1000)
+                            + " seconds. A key created on another core instance since the last load is missing "
+                            + "from the JWKS until then.", false, e);
         }
     }
 
@@ -650,7 +689,7 @@ public class SigningKeys extends ResourceDistributor.SingletonResource {
             NoSuchAlgorithmException, InvalidKeySpecException, UnsupportedJWTSigningAlgorithmException,
             TenantOrAppNotFoundException {
         // so that a key created on another core instance shows up here within the throttle interval
-        reloadIfStale();
+        reloadIfStaleOrServeCachedKeys();
 
         List<JsonObject> jwks = new ArrayList<>();
         for (KeyInfo key : getDynamicKeys()) {

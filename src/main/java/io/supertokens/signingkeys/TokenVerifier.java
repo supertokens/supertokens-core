@@ -27,8 +27,10 @@ import io.supertokens.utils.Utils;
 import org.jetbrains.annotations.TestOnly;
 
 import javax.annotation.Nullable;
+import java.util.Collection;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -182,9 +184,30 @@ public final class TokenVerifier {
         }
     }
 
+    /**
+     * Drops the counts of every app that is not in the list: an app that is gone keeps none. Called when the apps'
+     * signing key resources are loaded (see {@link SigningKeys#loadForAllTenants}).
+     */
+    static void forgetAppsOtherThan(Main main, Collection<AppIdentifier> apps) {
+        synchronized (COUNTS) {
+            Map<AppIdentifier, Counts> counts = COUNTS.get(main);
+            if (counts != null) {
+                counts.keySet().retainAll(new HashSet<>(apps));
+            }
+        }
+    }
+
     private static Counts getCounts(Main main, AppIdentifier appIdentifier) {
         synchronized (COUNTS) {
             return COUNTS.computeIfAbsent(main, m -> new HashMap<>()).computeIfAbsent(appIdentifier, a -> new Counts());
+        }
+    }
+
+    @TestOnly
+    public static Set<AppIdentifier> getAppsWithCounts(Main main) {
+        synchronized (COUNTS) {
+            Map<AppIdentifier, Counts> counts = COUNTS.get(main);
+            return counts == null ? new HashSet<>() : new HashSet<>(counts.keySet());
         }
     }
 

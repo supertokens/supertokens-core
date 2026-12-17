@@ -42,6 +42,9 @@ core_config_version: 0
 # requests using CDI 5.9 or newer. Values are "RS256" | "ES256" | "Ed25519" | "Falcon-R3" (round-3 Falcon-512, a
 # pre-standard post-quantum algorithm that may be deprecated once FN-DSA is final). Requests using older CDI versions
 # always get RS256.
+# Set a value other than "RS256" only once every core instance that uses this database runs a version that has this
+# setting: older cores can't read the signing keys it creates, and fail for the app (see the CHANGELOG before a
+# downgrade).
 # access_token_signing_algorithm:
 
 
@@ -49,6 +52,9 @@ core_config_version: 0
 # tokens with, for requests using CDI 5.9 or newer. Values are "RS256" | "ES256" | "Ed25519" | "Falcon-R3" (round-3
 # Falcon-512, a pre-standard post-quantum algorithm that may be deprecated once FN-DSA is final). Requests using older
 # CDI versions always get RS256.
+# Set a value other than "RS256" only once every core instance that uses this database runs a version that has this
+# setting: older cores can't read the signing keys it creates, and fail for the app (see the CHANGELOG before a
+# downgrade).
 # oauth_token_signing_algorithm:
 
 
