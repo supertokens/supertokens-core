@@ -65,7 +65,9 @@ core_config_version: 0
 
 # (OPTIONAL | Default: true) boolean value. If true, core instances that share a database tell each other right away
 # when an app's or tenant's configuration or the license changes, so the others reload it instead of waiting for
-# their periodic refresh. Uses one extra database connection per database.
+# their periodic refresh. Uses one extra database connection per database. Any role that can connect to the database
+# can send these messages: a message cannot change data, it only makes the core reload (at most about once a second).
+# Set to false if the database is shared with roles you do not trust.
 # cache_invalidation_notifications_enabled:
 
 # (OPTIONAL | Default: 120) int value. How long (seconds) the core waits at startup for a tenant storage to

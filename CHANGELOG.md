@@ -11,6 +11,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   changes, so the others reload it within about a second instead of at their next refresh (up to 60 seconds for
   configs, 4 hours for the license). Uses PostgreSQL LISTEN/NOTIFY: one extra connection per database per instance.
   The periodic refreshes stay. New config `cache_invalidation_notifications_enabled` (default `true`) turns it off.
+  Any role that can connect to the database can send such a message; it cannot change data, only make an instance
+  reload, which an instance does at most about once a second.
 
 ## [12.5.2]
 

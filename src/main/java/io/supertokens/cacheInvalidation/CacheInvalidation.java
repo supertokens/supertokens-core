@@ -55,6 +55,11 @@ import java.util.concurrent.locks.ReentrantLock;
  * after it starts listening (and after every reconnect); messages sent before that may have been missed, so the
  * receiver then reloads what that database holds. An instance ignores its own messages: it has already applied
  * the change. Messages are coalesced for {@link #DEBOUNCE_MS} and applied on one background thread.
+ *
+ * <p>Nothing tells who sent a message: PostgreSQL lets any role that can connect to the database send one. A message
+ * can only make the receiver reload, so what is bounded here is how often it reloads: the next reload starts no
+ * sooner than {@link #MIN_APPLY_INTERVAL_MS} after the previous one ended, and at most
+ * {@link #MAX_FEATURE_FLAG_APPS_PENDING} apps are remembered one by one.
  */
 public class CacheInvalidation extends ResourceDistributor.SingletonResource {
 
@@ -63,6 +68,9 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
     private static final String FEATURE_FLAG = "ff";
     private static final String TENANT_CONFIG = "tc";
     static final long DEBOUNCE_MS = 200;
+    static final long MIN_APPLY_INTERVAL_MS = 1000;
+    static final int MAX_FEATURE_FLAG_APPS_PENDING = 1000;
+    private static final long SHUTDOWN_WAIT_SECONDS = 10;
 
     private final Main main;
     private final String nodeId = UUID.randomUUID().toString();
@@ -76,9 +84,11 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
     private boolean tenantConfigsPending = false;
     private final Set<AppIdentifier> featureFlagAppsPending = new HashSet<>();
     private final Set<String> featureFlagUserPoolsPending = new HashSet<>();
+    // true from when a reload is scheduled until it has finished
     private boolean applyScheduled = false;
+    private long nextApplyNotBeforeNanos = System.nanoTime();
     private ScheduledExecutorService executor = null;
-    private boolean shutDown = false;
+    private volatile boolean shutDown = false;
 
     private CacheInvalidation(Main main) {
         this.main = main;
@@ -177,7 +187,9 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
     }
 
     /**
-     * Stops the background thread and closes the subscriptions. Called when the core stops.
+     * Closes the subscriptions and stops the background thread, waiting for a reload that is already running: it
+     * may be loading a storage, which the caller is about to close along with the others. Called when the core
+     * stops.
      */
     public static void shutdown(Main main) {
         CacheInvalidation instance;
@@ -197,13 +209,27 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
         } finally {
             instance.subscriptionsLock.unlock();
         }
+        ScheduledExecutorService executor;
         instance.pendingLock.lock();
         try {
-            if (instance.executor != null) {
-                instance.executor.shutdownNow();
+            executor = instance.executor;
+            if (executor != null) {
+                executor.shutdownNow();
             }
         } finally {
             instance.pendingLock.unlock();
+        }
+        if (executor == null) {
+            return;
+        }
+        try {
+            if (!executor.awaitTermination(SHUTDOWN_WAIT_SECONDS, TimeUnit.SECONDS)) {
+                Logging.error(main, TenantIdentifier.BASE_TENANT, "A reload started by a cache invalidation message "
+                        + "is still running after " + SHUTDOWN_WAIT_SECONDS + " seconds; stopping without it.",
+                        false);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -226,7 +252,15 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
             }
             if (FEATURE_FLAG.equals(parts[2]) && parts.length >= 5) {
                 AppIdentifier app = new AppIdentifier(parts[3], parts[4]);
-                schedule(() -> featureFlagAppsPending.add(app));
+                schedule(() -> {
+                    if (featureFlagAppsPending.size() < MAX_FEATURE_FLAG_APPS_PENDING) {
+                        featureFlagAppsPending.add(app);
+                    } else {
+                        // too many to remember one by one (the app is whatever the sender wrote): reload every
+                        // app of this database instead
+                        featureFlagUserPoolsPending.add(userPoolId);
+                    }
+                });
             } else if (TENANT_CONFIG.equals(parts[2])) {
                 schedule(() -> tenantConfigsPending = true);
             }
@@ -253,20 +287,33 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
                 return;
             }
             addPending.run();
-            if (!applyScheduled) {
-                if (executor == null) {
-                    executor = Executors.newSingleThreadScheduledExecutor(r -> {
-                        Thread t = new Thread(r, "supertokens-cache-invalidation");
-                        t.setDaemon(true);
-                        return t;
-                    });
-                }
-                applyScheduled = true;
-                executor.schedule(this::apply, DEBOUNCE_MS, TimeUnit.MILLISECONDS);
-            }
+            scheduleApplyIfPending();
         } finally {
             pendingLock.unlock();
         }
+    }
+
+    // Called with pendingLock held. One reload at a time, and the next one starts no sooner than
+    // MIN_APPLY_INTERVAL_MS (or, if that is longer, the time the previous one took) after the previous one ended:
+    // however many messages arrive, reloading takes at most half of the time. What arrives in the meantime waits
+    // for that next reload.
+    private void scheduleApplyIfPending() {
+        if (shutDown || applyScheduled) {
+            return;
+        }
+        if (!tenantConfigsPending && featureFlagAppsPending.isEmpty() && featureFlagUserPoolsPending.isEmpty()) {
+            return;
+        }
+        if (executor == null) {
+            executor = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "supertokens-cache-invalidation");
+                t.setDaemon(true);
+                return t;
+            });
+        }
+        applyScheduled = true;
+        long untilNextAllowedMs = TimeUnit.NANOSECONDS.toMillis(nextApplyNotBeforeNanos - System.nanoTime());
+        executor.schedule(this::apply, Math.max(DEBOUNCE_MS, untilNextAllowedMs), TimeUnit.MILLISECONDS);
     }
 
     private void apply() {
@@ -281,11 +328,14 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
             tenantConfigsPending = false;
             featureFlagAppsPending.clear();
             featureFlagUserPoolsPending.clear();
-            applyScheduled = false;
         } finally {
             pendingLock.unlock();
         }
+        long startedNanos = System.nanoTime();
         try {
+            if (shutDown) {
+                return;
+            }
             if (tenantConfigs) {
                 // the same reload the periodic SyncCoreConfigWithDb does; it also reloads the resources (feature
                 // flags included) of the tenants that changed
@@ -309,6 +359,9 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
                 }
             }
             for (AppIdentifier app : apps) {
+                if (shutDown) {
+                    return;
+                }
                 reloadFeatureFlag(app);
             }
             ProcessState.getInstance(main).addState(ProcessState.PROCESS_STATE.CACHE_INVALIDATION_APPLIED, null);
@@ -316,6 +369,17 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
             Logging.error(main, TenantIdentifier.BASE_TENANT,
                     "Applying cache invalidation messages failed; the periodic refresh will pick the changes up: "
                             + e.getMessage(), false, e);
+        } finally {
+            pendingLock.lock();
+            try {
+                long finishedNanos = System.nanoTime();
+                nextApplyNotBeforeNanos = finishedNanos + Math.max(
+                        TimeUnit.MILLISECONDS.toNanos(MIN_APPLY_INTERVAL_MS), finishedNanos - startedNanos);
+                applyScheduled = false;
+                scheduleApplyIfPending();
+            } finally {
+                pendingLock.unlock();
+            }
         }
     }
 

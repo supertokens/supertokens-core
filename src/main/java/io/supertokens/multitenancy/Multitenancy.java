@@ -587,7 +587,10 @@ public class Multitenancy extends ResourceDistributor.SingletonResource {
                     con -> {
                         try {
                             base.overwriteTenantConfig_Transaction(con, newTenant);
-                        } catch (DuplicateThirdPartyIdException | DuplicateClientTypeException e) {
+                        } catch (TenantOrAppNotFoundException | DuplicateThirdPartyIdException |
+                                 DuplicateClientTypeException e) {
+                            // wrapped so that every storage hands it back unchanged (the in-memory one turns a
+                            // TenantOrAppNotFoundException that escapes a transaction into a StorageQueryException)
                             throw new StorageTransactionLogicException(e);
                         }
                         CacheInvalidation.publishTenantConfigChange_Transaction(main, base, con,

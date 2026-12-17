@@ -19,6 +19,7 @@ package io.supertokens.test;
 import com.google.gson.JsonObject;
 import io.supertokens.Main;
 import io.supertokens.ProcessState;
+import io.supertokens.ResourceDistributor;
 import io.supertokens.cacheInvalidation.CacheInvalidation;
 import io.supertokens.cronjobs.CronTaskTest;
 import io.supertokens.emailpassword.EmailPassword;
@@ -47,6 +48,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.Arrays;
+import java.util.concurrent.CountDownLatch;
 import java.util.function.BooleanSupplier;
 
 import static org.junit.Assert.*;
@@ -97,6 +99,11 @@ public class CacheInvalidationTest {
 
     private static void awaitListening(TestingProcessManager.TestingProcess process) throws InterruptedException {
         assertNotNull(process.checkOrWaitForEvent(ProcessState.PROCESS_STATE.CACHE_INVALIDATION_LISTENING, 10000));
+    }
+
+    // a core reloads once when it starts listening; a test that counts on a later reload waits for this one first
+    private static void awaitFirstReload(TestingProcessManager.TestingProcess process) throws InterruptedException {
+        assertNotNull(process.checkOrWaitForEvent(ProcessState.PROCESS_STATE.CACHE_INVALIDATION_APPLIED, 5000));
     }
 
     private static void waitUntil(String what, BooleanSupplier condition) throws InterruptedException {
@@ -189,7 +196,7 @@ public class CacheInvalidationTest {
     }
 
     @Test
-    public void aChangeMadeWhileTheListenerWasDisconnectedIsPickedUpOnReconnect() throws Exception {
+    public void aChangeNoMessageToldOfIsPickedUpWhenTheListenerReconnects() throws Exception {
         TestingProcessManager.TestingProcess a = startCore(true);
         TestingProcessManager.TestingProcess b = startCore(true);
         try {
@@ -199,17 +206,152 @@ public class CacheInvalidationTest {
             awaitListening(a);
             awaitListening(b);
             Main coreB = b.getProcess();
-            ProcessState.getInstance(coreB).clear();
+            awaitFirstReload(b);
 
-            // drop every listener connection; the change below is published while (at least) the other core's
-            // listener is reconnecting, so it may never see the message itself
-            assertTrue(terminateListenerConnections(a.getProcess()) >= 2);
+            // an app written without the message, which is what a change committed while the other core was not
+            // listening looks like to it
             TenantIdentifier app = new TenantIdentifier(null, "ci-reconnect", null);
-            Multitenancy.addNewOrUpdateAppOrTenant(a.getProcess(), tenantConfig(app, true), false);
+            StorageLayer.getMultitenancyStorage(a.getProcess()).createTenant(tenantConfig(app, true));
+            ((MultitenancyStorage) StorageLayer.getBaseStorage(a.getProcess())).addTenantIdInTargetStorage(app);
+            Thread.sleep(1500);
+            assertNull(tenantIn(coreB, app));
 
-            assertNotNull(b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.CACHE_INVALIDATION_LISTENING, 10000));
+            // only reconnecting can tell the other core now
+            ProcessState.getInstance(coreB).clear();
+            assertTrue(terminateListenerConnections(a.getProcess()) >= 2);
+            awaitListening(b);
             waitUntil("the other core has the app after reconnecting", () -> tenantIn(coreB, app) != null);
         } finally {
+            a.kill();
+            b.kill();
+            assertNotNull(a.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+            assertNotNull(b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+        }
+    }
+
+    @Test
+    public void aFloodOfMessagesDoesNotMakeTheOtherCoreReloadBackToBack() throws Exception {
+        TestingProcessManager.TestingProcess a = startCore(true);
+        TestingProcessManager.TestingProcess b = startCore(true);
+        try {
+            if (!usesPostgres(a)) {
+                return;
+            }
+            awaitListening(a);
+            awaitListening(b);
+            Main coreB = b.getProcess();
+            awaitFirstReload(b);
+            Thread.sleep(1500);
+            ProcessState.getInstance(coreB).clear();
+
+            // what any role that can connect to the database can do: messages that look like another core's
+            long floodMs = 3000;
+            long end = System.currentTimeMillis() + floodMs;
+            while (System.currentTimeMillis() < end) {
+                publish(a.getProcess(), "1|not-a-core|tc||public|public");
+                Thread.sleep(20);
+            }
+            int reloads = ProcessState.getInstance(coreB)
+                    .getEventsByName(ProcessState.PROCESS_STATE.CACHE_INVALIDATION_APPLIED).size();
+            assertTrue(reloads >= 1);
+            // one per 200 ms debounce would be about 15
+            assertTrue("reloaded " + reloads + " times in " + floodMs + " ms", reloads <= 4);
+
+            // a real change right after the flood still arrives
+            TenantIdentifier app = new TenantIdentifier(null, "ci-flood", null);
+            Multitenancy.addNewOrUpdateAppOrTenant(a.getProcess(), tenantConfig(app, true), false);
+            waitUntil("the other core has the new app", () -> tenantIn(coreB, app) != null);
+        } finally {
+            a.kill();
+            b.kill();
+            assertNotNull(a.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+            assertNotNull(b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+        }
+    }
+
+    @Test
+    public void moreEnabledFeaturesMessagesThanAreRememberedReloadEveryAppOfTheDatabase() throws Exception {
+        TestingProcessManager.TestingProcess a = startCore(false);
+        TestingProcessManager.TestingProcess b = startCore(false);
+        try {
+            if (!usesPostgres(a)) {
+                return;
+            }
+            awaitListening(a);
+            awaitListening(b);
+            Main coreB = b.getProcess();
+            awaitFirstReload(b);
+            writeEnabledFeatures(a.getProcess(), "[]", false);
+            assertEquals(0, FeatureFlag.getInstance(coreB).getEnabledFeatures().length);
+
+            // a change no message names the app of
+            writeEnabledFeatures(a.getProcess(), "[\"MULTI_TENANCY\"]", false);
+            assertFalse(hasMultitenancy(coreB));
+
+            // more apps than are remembered one by one (1000), none of which exists
+            String[] messages = new String[1500];
+            for (int i = 0; i < messages.length; i++) {
+                messages[i] = "1|not-a-core|ff||no-such-app-" + i;
+            }
+            publish(a.getProcess(), messages);
+            waitUntil("the other core reloaded the apps of the database", () -> hasMultitenancy(coreB));
+        } finally {
+            a.kill();
+            b.kill();
+            assertNotNull(a.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+            assertNotNull(b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+        }
+    }
+
+    @Test
+    public void shutdownWaitsForAReloadThatIsAlreadyRunning() throws Exception {
+        TestingProcessManager.TestingProcess a = startCore(true);
+        TestingProcessManager.TestingProcess b = startCore(true);
+        CountDownLatch releaseLock = new CountDownLatch(1);
+        try {
+            if (!usesPostgres(a)) {
+                return;
+            }
+            awaitListening(a);
+            awaitListening(b);
+            Main coreB = b.getProcess();
+            awaitFirstReload(b);
+
+            // the other core's reload cannot get past the lock it loads tenants under
+            CountDownLatch lockHeld = new CountDownLatch(1);
+            Thread lockHolder = new Thread(() -> {
+                try {
+                    coreB.getResourceDistributor().withResourceDistributorLock(() -> {
+                        lockHeld.countDown();
+                        try {
+                            releaseLock.await();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        return null;
+                    });
+                } catch (ResourceDistributor.FuncException e) {
+                    throw new IllegalStateException(e);
+                }
+            });
+            lockHolder.start();
+            lockHeld.await();
+            Multitenancy.addNewOrUpdateAppOrTenant(a.getProcess(),
+                    tenantConfig(new TenantIdentifier(null, "ci-shutdown", null), true), false);
+            waitUntil("the other core's reload is waiting for the lock", () -> Thread.getAllStackTraces().keySet()
+                    .stream().anyMatch(t -> t.getName().equals("supertokens-cache-invalidation")
+                            && t.getState() == Thread.State.BLOCKED));
+
+            Thread shutdown = new Thread(() -> CacheInvalidation.shutdown(coreB));
+            shutdown.start();
+            shutdown.join(1000);
+            assertTrue("shutdown returned while the reload was still running", shutdown.isAlive());
+
+            releaseLock.countDown();
+            shutdown.join(10000);
+            assertFalse(shutdown.isAlive());
+        } finally {
+            releaseLock.countDown();
             a.kill();
             b.kill();
             assertNotNull(a.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
@@ -339,6 +481,17 @@ public class CacheInvalidationTest {
             if (publish) {
                 CacheInvalidation.publishFeatureFlagChange_Transaction(main, storage, con,
                         TenantIdentifier.BASE_TENANT.toAppIdentifier());
+            }
+            storage.commitTransaction(con);
+            return null;
+        });
+    }
+
+    private static void publish(Main main, String... payloads) throws Exception {
+        SQLStorage storage = (SQLStorage) StorageLayer.getBaseStorage(main);
+        storage.startTransaction(con -> {
+            for (String payload : payloads) {
+                storage.publishCacheInvalidation_Transaction(con, payload);
             }
             storage.commitTransaction(con);
             return null;
