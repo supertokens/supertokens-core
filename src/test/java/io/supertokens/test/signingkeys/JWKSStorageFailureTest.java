@@ -25,6 +25,7 @@ import io.supertokens.pluginInterface.exceptions.StorageQueryException;
 import io.supertokens.pluginInterface.exceptions.StorageTransactionLogicException;
 import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
 import io.supertokens.pluginInterface.sqlStorage.SQLStorage;
+import io.supertokens.signingkeys.AccessTokenSigningKey;
 import io.supertokens.signingkeys.SigningKeys;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.test.TestingProcessManager;
@@ -38,6 +39,7 @@ import java.sql.Connection;
 import java.sql.Statement;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.Assert.*;
 
@@ -114,9 +116,34 @@ public class JWKSStorageFailureTest {
     }
 
     private static JsonObject jwks(TestingProcess process) throws Exception {
+        return jwks(process, new HashMap<>());
+    }
+
+    private static JsonObject jwks(TestingProcess process, Map<String, String> responseHeaders) throws Exception {
         return HttpRequest.sendGETRequestWithResponseHeaders(process.getProcess(), "",
                 "http://localhost:" + HttpRequestForTesting.corePort + "/.well-known/jwks.json", null, 5000, 5000,
-                null, new HashMap<>());
+                null, responseHeaders);
+    }
+
+    private static JsonObject recipeJwks(TestingProcess process) throws Exception {
+        return HttpRequestForTesting.sendGETRequest(process.getProcess(), "",
+                "http://localhost:" + HttpRequestForTesting.corePort + "/recipe/jwt/jwks", null, 5000, 5000, null,
+                Utils.getCdiVersionStringLatestForTests(), "jwt");
+    }
+
+    // No dynamic key can sign after this, so the next key is due: every read of the dynamic keys that may refresh
+    // them tries to create it. The keys in memory stay valid for verification.
+    private static void makeDynamicKeyRotationDue(TestingProcess process) {
+        AccessTokenSigningKey.getInstance(process.getProcess()).setDynamicSigningKeyOverlapMS(Integer.MAX_VALUE);
+    }
+
+    private static String cacheControlOf(Map<String, String> responseHeaders) {
+        for (Map.Entry<String, String> header : responseHeaders.entrySet()) {
+            if ("Cache-Control".equalsIgnoreCase(header.getKey())) {
+                return header.getValue();
+            }
+        }
+        return null;
     }
 
     private static int loadStates(TestingProcess process) {
@@ -165,6 +192,70 @@ public class JWKSStorageFailureTest {
             int statesBeforeRecovery = loadStates(process);
             assertEquals(warm.get("keys"), jwks(process).get("keys"));
             assertEquals(statesBeforeRecovery + 2, loadStates(process));
+        } finally {
+            if (broken) {
+                repairKeyStorage(process);
+            }
+        }
+
+        stop(process);
+    }
+
+    @Test
+    public void testJwksIsServedFromTheCacheWhenAKeyRotationIsDueWhileKeyStorageFails() throws Exception {
+        TestingProcess process = start();
+        if (!isInMemory(process)) {
+            return;
+        }
+        SigningKeys.setThrottledReloadIntervalMS(INTERVAL_MS);
+
+        // warm: both caches were loaded just now, so the throttled reload is not due for the requests below
+        JsonObject warm = jwks(process);
+        assertEquals(2, warm.get("keys").getAsJsonArray().size());
+
+        breakKeyStorage(process);
+        boolean broken = true;
+        try {
+            makeDynamicKeyRotationDue(process);
+
+            // the rotation refresh reads storage and fails: the cached keys are served, by both JWKS APIs, with the
+            // shortest max-age, so that clients ask again soon
+            int statesBefore = loadStates(process);
+            Map<String, String> headers = new HashMap<>();
+            assertEquals(warm.get("keys"), jwks(process, headers).get("keys"));
+            assertEquals("max-age=1, must-revalidate", cacheControlOf(headers));
+            int statesAfterFailedRefresh = loadStates(process);
+            assertTrue(statesAfterFailedRefresh > statesBefore);
+
+            // a failed refresh is not tried again on the next requests
+            for (int i = 0; i < 5; i++) {
+                assertEquals(warm.get("keys"), jwks(process).get("keys"));
+                assertEquals(warm.get("keys"), recipeJwks(process).get("keys"));
+            }
+            assertEquals(statesAfterFailedRefresh, loadStates(process));
+
+            // once the interval has passed, the throttled reload fails first: still the cached keys, and still one
+            // read of storage per interval
+            Thread.sleep(INTERVAL_MS + 100);
+            headers = new HashMap<>();
+            assertEquals(warm.get("keys"), jwks(process, headers).get("keys"));
+            assertEquals("max-age=1, must-revalidate", cacheControlOf(headers));
+            int statesAfterFailedReload = loadStates(process);
+            assertEquals(statesAfterFailedRefresh + 1, statesAfterFailedReload);
+            for (int i = 0; i < 5; i++) {
+                assertEquals(warm.get("keys"), recipeJwks(process).get("keys"));
+                assertEquals(warm.get("keys"), jwks(process).get("keys"));
+            }
+            assertEquals(statesAfterFailedReload, loadStates(process));
+
+            repairKeyStorage(process);
+            broken = false;
+
+            // with storage back, the rotation happens at the next load that is due
+            Thread.sleep(INTERVAL_MS + 100);
+            JsonObject recovered = jwks(process);
+            assertTrue(recovered.get("keys").getAsJsonArray().size() > 2);
+            assertTrue(loadStates(process) > statesAfterFailedReload);
         } finally {
             if (broken) {
                 repairKeyStorage(process);

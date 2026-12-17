@@ -65,7 +65,8 @@ public class SigningKeys extends ResourceDistributor.SingletonResource {
 
     // When either cache was last loaded from storage. Every load counts. See reloadIfStale.
     private volatile long lastLoadTime = 0;
-    // When a throttled reload last failed on storage. The next one waits for the throttle interval too, so that a
+    // When a throttled reload, or a refresh of the dynamic keys for the JWKS, last failed on storage. The next
+    // throttled reload waits for the throttle interval too, and the JWKS reads no storage until then, so that a
     // storage that fails is read at most once per interval, as one that works.
     private volatile long lastFailedThrottledReloadTime = 0;
     private static final long DEFAULT_THROTTLED_RELOAD_INTERVAL_MS = 30000;
@@ -489,7 +490,8 @@ public class SigningKeys extends ResourceDistributor.SingletonResource {
 
     /**
      * The JWKS max-age: the time until the next dynamic key is due, taking the soonest over every algorithm that
-     * has a dynamic key still in its signing window.
+     * has a dynamic key still in its signing window. One second, the minimum, while a key is due and could not be
+     * created because storage fails.
      */
     public long getCacheDurationInSeconds()
             throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException,
@@ -499,7 +501,8 @@ public class SigningKeys extends ResourceDistributor.SingletonResource {
         long overlap = AccessTokenSigningKey.getInstance(appIdentifier, main).getDynamicSigningKeyOverlapMS();
         long now = System.currentTimeMillis();
 
-        List<KeyInfo> dynamicKeys = getDynamicKeys();
+        // only the public JWKS API asks for this, right after getJWKS: it must not fail where that didn't
+        List<KeyInfo> dynamicKeys = getDynamicKeysOrServeCachedKeys();
         long timeLeftForNewKeyCreation = Long.MAX_VALUE;
         Set<SigningAlgorithm> seen = EnumSet.noneOf(SigningAlgorithm.class);
         for (KeyInfo key : dynamicKeys) {
@@ -655,6 +658,11 @@ public class SigningKeys extends ResourceDistributor.SingletonResource {
                 > throttledReloadIntervalMS;
     }
 
+    // Whether a read of storage for the JWKS failed within the throttle interval
+    private boolean isBackingOffAfterFailedReload() {
+        return System.currentTimeMillis() - this.lastFailedThrottledReloadTime <= throttledReloadIntervalMS;
+    }
+
     // The JWKS must not depend on storage while this instance has keys to serve: backend SDKs fetch it to verify
     // tokens without calling the core. So its reload is best effort. Only an instance with nothing cached reports
     // the failure, since it has no key to serve.
@@ -675,6 +683,44 @@ public class SigningKeys extends ResourceDistributor.SingletonResource {
         }
     }
 
+    // The dynamic keys for the JWKS and its max-age. getDynamicKeys reads storage when the next key of a required
+    // algorithm is due, or when one has no key left, and the keys in memory verify tokens just the same while that
+    // read fails. So here it is best effort too: a failure is logged and starts the back-off of the throttled
+    // reload, during which this reads no storage. Only an instance with no cached key to serve reports the failure.
+    private List<KeyInfo> getDynamicKeysOrServeCachedKeys()
+            throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException,
+            UnsupportedJWTSigningAlgorithmException {
+        if (isBackingOffAfterFailedReload()) {
+            List<KeyInfo> cachedKeys = cachedKeysToServeForJWKS();
+            if (!cachedKeys.isEmpty()) {
+                return cachedKeys;
+            }
+        }
+        try {
+            return getDynamicKeys();
+        } catch (StorageQueryException | StorageTransactionLogicException e) {
+            List<KeyInfo> cachedKeys = cachedKeysToServeForJWKS();
+            if (cachedKeys.isEmpty()) {
+                throw e;
+            }
+            this.lastFailedThrottledReloadTime = System.currentTimeMillis();
+            Logging.error(main, appIdentifier.getAsPublicTenantIdentifier(),
+                    "Could not refresh the dynamic signing keys from storage for the JWKS. Serving the keys this "
+                            + "instance has cached, and trying again in " + (throttledReloadIntervalMS / 1000)
+                            + " seconds. A signing key that is due is not created until then.", false, e);
+            return cachedKeys;
+        }
+    }
+
+    // The unexpired dynamic keys in memory, or nothing when either cache was never loaded: the JWKS is made of both
+    private List<KeyInfo> cachedKeysToServeForJWKS() {
+        List<KeyInfo> cachedDynamicKeys = this.dynamicKeys;
+        if (cachedDynamicKeys == null || this.staticKeys == null) {
+            return Collections.emptyList();
+        }
+        return unexpired(cachedDynamicKeys);
+    }
+
     /**
      * Used to return public keys that a JWT verifier will use: the dynamic keys of every algorithm, newest first,
      * then the static keys. Note returns an empty array if there are no keys in storage.
@@ -692,7 +738,7 @@ public class SigningKeys extends ResourceDistributor.SingletonResource {
         reloadIfStaleOrServeCachedKeys();
 
         List<JsonObject> jwks = new ArrayList<>();
-        for (KeyInfo key : getDynamicKeys()) {
+        for (KeyInfo key : getDynamicKeysOrServeCachedKeys()) {
             addJWK(jwks, key.id, key.getKeyPair());
         }
         JWTSigningKey.StaticKeys staticKeysSnapshot = getStaticKeysSnapshot();
