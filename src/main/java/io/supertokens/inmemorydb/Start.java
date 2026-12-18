@@ -24,6 +24,8 @@ import io.supertokens.inmemorydb.config.SQLiteConfig;
 import io.supertokens.inmemorydb.queries.*;
 import io.supertokens.pluginInterface.*;
 import io.supertokens.pluginInterface.accountinfo.AccountInfoStorage;
+import io.supertokens.pluginInterface.cacheInvalidation.CacheInvalidationListener;
+import io.supertokens.pluginInterface.cacheInvalidation.CacheInvalidationSubscription;
 import io.supertokens.pluginInterface.authRecipe.*;
 import io.supertokens.pluginInterface.authRecipe.exceptions.*;
 import io.supertokens.pluginInterface.authRecipe.sqlStorage.AuthRecipeSQLStorage;
@@ -671,6 +673,17 @@ public class Start
             }
             throw new StorageQueryException(e);
         }
+    }
+
+    // The in-memory database belongs to one core instance, so there is nobody to tell.
+    @Override
+    public void publishCacheInvalidation_Transaction(TransactionConnection con, String payload) {
+    }
+
+    @Override
+    public CacheInvalidationSubscription subscribeToCacheInvalidations(CacheInvalidationListener listener) {
+        return () -> {
+        };
     }
 
     @Override
@@ -2911,25 +2924,42 @@ public class Start
         try {
             MultitenancyQueries.createTenantConfig(this, tenantConfig);
         } catch (StorageTransactionLogicException e) {
-            if (e.actualException instanceof SQLiteException) {
-                String errorMessage = e.actualException.getMessage();
-                SQLiteConfig config = Config.getConfig(this);
-                if (isPrimaryKeyError(errorMessage, config.getTenantConfigsTable(),
-                        new String[]{"connection_uri_domain", "app_id", "tenant_id"})) {
-                    throw new DuplicateTenantException();
-                }
-                if (isPrimaryKeyError(errorMessage, config.getTenantThirdPartyProvidersTable(),
-                        new String[]{"connection_uri_domain", "app_id", "tenant_id", "third_party_id"})) {
-                    throw new DuplicateThirdPartyIdException();
-                }
-                if (isPrimaryKeyError(errorMessage, config.getTenantThirdPartyProviderClientsTable(),
-                        new String[]{"connection_uri_domain", "app_id", "tenant_id", "third_party_id",
-                                "client_type"})) {
-                    throw new DuplicateClientTypeException();
-                }
-            }
-            throw new StorageQueryException(e.actualException);
+            throw toCreateTenantException(e.actualException);
         }
+    }
+
+    @Override
+    public void createTenant_Transaction(TransactionConnection con, TenantConfig tenantConfig)
+            throws DuplicateTenantException, StorageQueryException, DuplicateThirdPartyIdException,
+            DuplicateClientTypeException {
+        try {
+            MultitenancyQueries.createTenantConfig_Transaction(this, (Connection) con.getConnection(), tenantConfig);
+        } catch (SQLException e) {
+            throw toCreateTenantException(e);
+        }
+    }
+
+    // Translates a failed tenant config insert into the exception the interface declares for it.
+    private StorageQueryException toCreateTenantException(Exception e)
+            throws DuplicateTenantException, DuplicateThirdPartyIdException, DuplicateClientTypeException {
+        if (e instanceof SQLiteException) {
+            String errorMessage = e.getMessage();
+            SQLiteConfig config = Config.getConfig(this);
+            if (isPrimaryKeyError(errorMessage, config.getTenantConfigsTable(),
+                    new String[]{"connection_uri_domain", "app_id", "tenant_id"})) {
+                throw new DuplicateTenantException();
+            }
+            if (isPrimaryKeyError(errorMessage, config.getTenantThirdPartyProvidersTable(),
+                    new String[]{"connection_uri_domain", "app_id", "tenant_id", "third_party_id"})) {
+                throw new DuplicateThirdPartyIdException();
+            }
+            if (isPrimaryKeyError(errorMessage, config.getTenantThirdPartyProviderClientsTable(),
+                    new String[]{"connection_uri_domain", "app_id", "tenant_id", "third_party_id",
+                            "client_type"})) {
+                throw new DuplicateClientTypeException();
+            }
+        }
+        return new StorageQueryException(e);
     }
 
     @Override
@@ -3011,6 +3041,31 @@ public class Start
     @Override
     public void deleteTenantIdInTargetStorage(TenantIdentifier tenantIdentifier) throws StorageQueryException {
         MultitenancyQueries.deleteTenantIdInTargetStorage(this, tenantIdentifier);
+    }
+
+    @Override
+    public boolean deleteTenantInfoInBaseStorage_Transaction(TransactionConnection con,
+                                                             TenantIdentifier tenantIdentifier)
+            throws StorageQueryException {
+        try {
+            return MultitenancyQueries.deleteTenantConfig_Transaction(this, (Connection) con.getConnection(),
+                    tenantIdentifier);
+        } catch (SQLException e) {
+            throw new StorageQueryException(e);
+        }
+    }
+
+    @Override
+    public boolean deleteAppInfoInBaseStorage_Transaction(TransactionConnection con, AppIdentifier appIdentifier)
+            throws StorageQueryException {
+        return deleteTenantInfoInBaseStorage_Transaction(con, appIdentifier.getAsPublicTenantIdentifier());
+    }
+
+    @Override
+    public boolean deleteConnectionUriDomainInfoInBaseStorage_Transaction(TransactionConnection con,
+                                                                          String connectionUriDomain)
+            throws StorageQueryException {
+        return deleteTenantInfoInBaseStorage_Transaction(con, new TenantIdentifier(connectionUriDomain, null, null));
     }
 
     @Override

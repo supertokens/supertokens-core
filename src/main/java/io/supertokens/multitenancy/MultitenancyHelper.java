@@ -20,6 +20,7 @@ import com.google.gson.JsonObject;
 import io.supertokens.Main;
 import io.supertokens.ProcessState;
 import io.supertokens.ResourceDistributor;
+import io.supertokens.cacheInvalidation.CacheInvalidation;
 import io.supertokens.config.Config;
 import io.supertokens.cronjobs.Cronjobs;
 import io.supertokens.featureflag.FeatureFlag;
@@ -58,6 +59,13 @@ public class MultitenancyHelper extends ResourceDistributor.SingletonResource {
     // based on the config value. However, we need to keep all the list of CUDs from the db to be able
     // to check if the CUD is present in the DB or not, while processing the requests.
     private volatile Set<String> dangerous_allCUDsFromDb = new HashSet<>();
+
+    // Apps for which the last load could not create every per-app resource (enabled features, signing keys). The
+    // usual reason: the app is in the base storage but not yet in its own storage, where its keys refer to it; the
+    // core that creates an app writes the two one after the other, and a refresh here can fall in between. Nothing
+    // in the tenant list changes afterwards, so a refresh that finds no change retries these apps, and only these.
+    // Read and written with the resource distributor lock held.
+    private Set<AppIdentifier> appsWithResourcesNotLoaded = new HashSet<>();
 
     private MultitenancyHelper(Main main) throws StorageQueryException {
         this.main = main;
@@ -162,6 +170,12 @@ public class MultitenancyHelper extends ResourceDistributor.SingletonResource {
                     this.dangerous_allCUDsFromDb = buildCUDSet(tenantsFromDb);
                     this.tenantConfigs = filteredTenantsFromDb;
                     if (tenantsThatChanged.size() == 0 && sameNumberOfTenants) {
+                        if (reloadAllResources && !this.appsWithResourcesNotLoaded.isEmpty()) {
+                            // with nothing changed, these loads keep every resource that exists and create only
+                            // the missing ones
+                            loadFeatureFlag(tenantsThatChanged);
+                            loadSigningKeys(tenantsThatChanged);
+                        }
                         return tenantsThatChanged;
                     }
 
@@ -196,6 +210,15 @@ public class MultitenancyHelper extends ResourceDistributor.SingletonResource {
      * configs haven't changed (preserving object identity for tests that check assertEquals).
      */
     public List<TenantIdentifier> refreshAfterKnownTenantChange(TenantIdentifier changedTenant) {
+        return refreshAfterKnownTenantChanges(List.of(changedTenant));
+    }
+
+    /**
+     * {@link #refreshAfterKnownTenantChange} for several changed tenants at once: the tenants are read from the
+     * database once, every changed tenant (and the tenants under it) is compared against that one snapshot, and the
+     * config and storage are reloaded at most once, however many of them changed.
+     */
+    public List<TenantIdentifier> refreshAfterKnownTenantChanges(Collection<TenantIdentifier> changedTenants) {
         try {
             return main.getResourceDistributor().withResourceDistributorLock(() -> {
                 try {
@@ -208,34 +231,36 @@ public class MultitenancyHelper extends ResourceDistributor.SingletonResource {
                         existingTenantIds.add(tc.tenantIdentifier);
                     }
 
-                    // Compute the affected set: the changed tenant + children that inherit from it
-                    List<TenantIdentifier> affectedTenants = new ArrayList<>();
-                    affectedTenants.add(changedTenant);
+                    // Compute the affected set: each changed tenant + children that inherit from it
+                    Set<TenantIdentifier> affectedTenantIds = new LinkedHashSet<>();
+                    for (TenantIdentifier changedTenant : changedTenants) {
+                        affectedTenantIds.add(changedTenant);
 
-                    // If the changed tenant is a parent (app or CUD level), child tenants
-                    // inherit its config and may also need reloading
-                    if (changedTenant.getTenantId().equals(TenantIdentifier.DEFAULT_TENANT_ID)) {
-                        for (TenantConfig tc : filteredTenantsFromDb) {
-                            TenantIdentifier ti = tc.tenantIdentifier;
-                            if (ti.equals(changedTenant)) continue;
+                        // If the changed tenant is a parent (app or CUD level), child tenants
+                        // inherit its config and may also need reloading
+                        if (changedTenant.getTenantId().equals(TenantIdentifier.DEFAULT_TENANT_ID)) {
+                            for (TenantConfig tc : filteredTenantsFromDb) {
+                                TenantIdentifier ti = tc.tenantIdentifier;
+                                if (ti.equals(changedTenant)) continue;
 
-                            boolean isChild;
-                            if (changedTenant.getAppId().equals(TenantIdentifier.DEFAULT_APP_ID)) {
-                                // CUD level parent: affects all tenants in this CUD
-                                isChild = ti.getConnectionUriDomain()
-                                        .equals(changedTenant.getConnectionUriDomain());
-                            } else {
-                                // App level parent: affects all tenants in this app
-                                isChild = ti.getConnectionUriDomain()
-                                        .equals(changedTenant.getConnectionUriDomain())
-                                        && ti.getAppId().equals(changedTenant.getAppId());
-                            }
-                            if (isChild) {
-                                affectedTenants.add(ti);
+                                boolean isChild;
+                                if (changedTenant.getAppId().equals(TenantIdentifier.DEFAULT_APP_ID)) {
+                                    // CUD level parent: affects all tenants in this CUD
+                                    isChild = ti.getConnectionUriDomain()
+                                            .equals(changedTenant.getConnectionUriDomain());
+                                } else {
+                                    // App level parent: affects all tenants in this app
+                                    isChild = ti.getConnectionUriDomain()
+                                            .equals(changedTenant.getConnectionUriDomain())
+                                            && ti.getAppId().equals(changedTenant.getAppId());
+                                }
+                                if (isChild) {
+                                    affectedTenantIds.add(ti);
+                                }
                             }
                         }
                     }
-                    Set<TenantIdentifier> affectedTenantIds = new HashSet<>(affectedTenants);
+                    List<TenantIdentifier> affectedTenants = new ArrayList<>(affectedTenantIds);
 
                     // Only the affected tenants take their config from the DB; every other tenant that is
                     // already loaded keeps its in-memory config, which is the one its resources were loaded
@@ -407,11 +432,40 @@ public class MultitenancyHelper extends ResourceDistributor.SingletonResource {
         SAMLCertificate.loadForAllTenants(main, apps, tenantsThatChanged);
         JWTSigningKey.loadForAllTenants(main, apps, tenantsThatChanged);
         SigningKeys.loadForAllTenants(main, apps, tenantsThatChanged);
+        rememberAppsWithResourcesNotLoaded(apps);
+    }
+
+    // The loaders above (and loadFeatureFlag, which every caller runs before them) log a resource they cannot
+    // create and go on with the other apps, so what is missing is looked up afterwards.
+    private void rememberAppsWithResourcesNotLoaded(List<AppIdentifier> apps) {
+        try {
+            main.getResourceDistributor().withResourceDistributorLock(() -> {
+                Set<AppIdentifier> notLoaded = new HashSet<>();
+                for (AppIdentifier app : apps) {
+                    try {
+                        FeatureFlag.getInstance(main, app);
+                        AccessTokenSigningKey.getInstance(app, main);
+                        RefreshTokenKey.getInstance(app, main);
+                        SAMLCertificate.getInstance(app, main);
+                        JWTSigningKey.getInstance(app, main);
+                        SigningKeys.getInstance(app, main);
+                    } catch (TenantOrAppNotFoundException e) {
+                        notLoaded.add(app);
+                    }
+                }
+                this.appsWithResourcesNotLoaded = notLoaded;
+                return null;
+            });
+        } catch (ResourceDistributor.FuncException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     public void refreshCronjobs() {
         List<List<TenantIdentifier>> list = StorageLayer.getTenantsWithUniqueUserPoolId(main);
         Cronjobs.getInstance(main).setTenantsInfo(list);
+        // the set of databases may have changed with the tenants
+        CacheInvalidation.getInstance(main).syncSubscriptions();
     }
 
     public TenantConfig[] getAllTenants() {

@@ -13,6 +13,7 @@ import com.google.gson.JsonPrimitive;
 import io.supertokens.authRecipe.ApproximateUserCount;
 import io.supertokens.Main;
 import io.supertokens.ProcessState;
+import io.supertokens.cacheInvalidation.CacheInvalidation;
 import io.supertokens.cronjobs.Cronjobs;
 import io.supertokens.cronjobs.telemetry.Telemetry;
 import io.supertokens.ee.cronjobs.EELicenseCheck;
@@ -25,9 +26,12 @@ import io.supertokens.httpRequest.HttpResponseException;
 import io.supertokens.multitenancy.Multitenancy;
 import io.supertokens.output.Logging;
 import io.supertokens.pluginInterface.*;
+import io.supertokens.pluginInterface.auditlog.ActivityLogSQLStorage;
+import io.supertokens.pluginInterface.auditlog.AuditedResult;
 import io.supertokens.pluginInterface.authRecipe.AuthRecipeStorage;
 import io.supertokens.pluginInterface.dashboard.sqlStorage.DashboardSQLStorage;
 import io.supertokens.pluginInterface.exceptions.StorageQueryException;
+import io.supertokens.pluginInterface.exceptions.StorageTransactionLogicException;
 import io.supertokens.pluginInterface.multitenancy.AppIdentifier;
 import io.supertokens.pluginInterface.multitenancy.TenantConfig;
 import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
@@ -36,6 +40,7 @@ import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoun
 import io.supertokens.pluginInterface.oauth.OAuthStorage;
 import io.supertokens.pluginInterface.saml.SAMLStorage;
 import io.supertokens.pluginInterface.session.sqlStorage.SessionSQLStorage;
+import io.supertokens.pluginInterface.sqlStorage.SQLStorage;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.utils.Utils;
 import io.supertokens.version.Version;
@@ -89,8 +94,13 @@ public class EEFeatureFlag implements io.supertokens.featureflag.EEFeatureFlagIn
     // from NPE-ing on auto-unboxing and matches the value the old boot sync produced for a key-less core.
     private Boolean isLicenseKeyPresent = Boolean.FALSE;
 
+    // The cache of the enabled features. All three are read and written under enabledFeaturesCacheLock, which is
+    // never held during a database call. The generation changes whenever the cache is invalidated or this instance
+    // saves new features: a database read that started before that must not put its (older) result into the cache.
+    private final Object enabledFeaturesCacheLock = new Object();
     private long enabledFeaturesValueReadFromDbTime = -1;
     private EE_FEATURES[] enabledFeaturesFromDb = null;
+    private long enabledFeaturesCacheGeneration = 0;
 
     private Main main;
 
@@ -99,7 +109,10 @@ public class EEFeatureFlag implements io.supertokens.featureflag.EEFeatureFlagIn
     @Override
     @TestOnly
     public void updateEnabledFeaturesValueReadFromDbTime(long newTime) {
-        this.enabledFeaturesValueReadFromDbTime = newTime;
+        synchronized (enabledFeaturesCacheLock) {
+            this.enabledFeaturesCacheGeneration++;
+            this.enabledFeaturesValueReadFromDbTime = newTime;
+        }
     }
 
     @Override
@@ -613,39 +626,85 @@ public class EEFeatureFlag implements io.supertokens.featureflag.EEFeatureFlagIn
         Arrays.stream(features).forEach(ee_features -> json.add(new JsonPrimitive(ee_features.toString())));
         //Logging.debug(main, appIdentifier.getAsPublicTenantIdentifier(),
         //      "Saving new feature flag in database: " + json);
-        StorageLayer.getStorage(this.appIdentifier.getAsPublicTenantIdentifier(), main)
-                .setKeyValue(this.appIdentifier.getAsPublicTenantIdentifier(), FEATURE_FLAG_KEY_IN_DB,
-                        new KeyValueInfo(json.toString()));
-        this.enabledFeaturesValueReadFromDbTime = System.currentTimeMillis();
-        this.enabledFeaturesFromDb = features;
+        Storage storage = StorageLayer.getStorage(this.appIdentifier.getAsPublicTenantIdentifier(), main);
+        KeyValueInfo value = new KeyValueInfo(json.toString());
+        if (storage instanceof SQLStorage sqlStorage && storage instanceof ActivityLogSQLStorage) {
+            // the other core instances sharing this database hear of the change once it commits
+            try {
+                ((ActivityLogSQLStorage) sqlStorage).startAuditedTransaction(this.appIdentifier, con -> {
+                    try {
+                        // the license check writes the features of every app daily and after each start; only a
+                        // change is written and announced, so the other instances don't reload for nothing
+                        KeyValueInfo stored = sqlStorage.getKeyValue_Transaction(
+                                this.appIdentifier.getAsPublicTenantIdentifier(), con, FEATURE_FLAG_KEY_IN_DB);
+                        if (stored != null && value.value.equals(stored.value)) {
+                            return AuditedResult.withoutAudit(null, "nothing is written: the enabled features "
+                                    + "stored for the app are already these.");
+                        }
+                        sqlStorage.setKeyValue_Transaction(this.appIdentifier.getAsPublicTenantIdentifier(), con,
+                                FEATURE_FLAG_KEY_IN_DB, value);
+                    } catch (TenantOrAppNotFoundException e) {
+                        // wrapped so that every storage hands it back unchanged (the in-memory one turns a
+                        // TenantOrAppNotFoundException that escapes a transaction into a StorageQueryException)
+                        throw new StorageTransactionLogicException(e);
+                    }
+                    CacheInvalidation.publishFeatureFlagChange_Transaction(main, sqlStorage, con, this.appIdentifier);
+                    return AuditedResult.withoutAudit(null, "the enabled features follow the license and are not an "
+                            + "audit event; the transaction carries the message telling the other core instances to "
+                            + "reload them.");
+                });
+            } catch (StorageTransactionLogicException e) {
+                if (e.actualException instanceof TenantOrAppNotFoundException) {
+                    throw (TenantOrAppNotFoundException) e.actualException;
+                }
+                throw new StorageQueryException(e.actualException);
+            }
+        } else {
+            storage.setKeyValue(this.appIdentifier.getAsPublicTenantIdentifier(), FEATURE_FLAG_KEY_IN_DB, value);
+        }
+        synchronized (enabledFeaturesCacheLock) {
+            this.enabledFeaturesCacheGeneration++;
+            this.enabledFeaturesValueReadFromDbTime = System.currentTimeMillis();
+            this.enabledFeaturesFromDb = features;
+        }
     }
 
     private EE_FEATURES[] getEnabledEEFeaturesFromDbOrCache()
             throws StorageQueryException, TenantOrAppNotFoundException {
-        if (this.enabledFeaturesValueReadFromDbTime == -1
-                || (System.currentTimeMillis()
-                - this.enabledFeaturesValueReadFromDbTime > INTERVAL_BETWEEN_DB_READS)) {
-            //Logging.debug(main, appIdentifier.getAsPublicTenantIdentifier(), "Reading feature flag from database");
-            KeyValueInfo keyValueInfo = StorageLayer.getStorage(this.appIdentifier.getAsPublicTenantIdentifier(), main)
-                    .getKeyValue(this.appIdentifier.getAsPublicTenantIdentifier(), FEATURE_FLAG_KEY_IN_DB);
-            if (keyValueInfo == null) {
-                //Logging.debug(main, appIdentifier.getAsPublicTenantIdentifier(), "No feature flag set in db");
-                return new EE_FEATURES[]{};
+        long generation;
+        synchronized (enabledFeaturesCacheLock) {
+            if (this.enabledFeaturesValueReadFromDbTime != -1
+                    && (System.currentTimeMillis()
+                    - this.enabledFeaturesValueReadFromDbTime <= INTERVAL_BETWEEN_DB_READS)) {
+                //Logging.debug(main, appIdentifier.getAsPublicTenantIdentifier(),
+                //        "Returning feature flag from cache");
+                return this.enabledFeaturesFromDb;
             }
-            JsonArray featuresArrayJson = new JsonParser().parse(keyValueInfo.value).getAsJsonArray();
-            List<EE_FEATURES> enabledFeatures = new ArrayList<>();
-            for (int i = 0; i < featuresArrayJson.size(); i++) {
-                EE_FEATURES feature = EE_FEATURES.getEnumFromString(featuresArrayJson.get(i).getAsString());
-                if (feature != null) {
-                    enabledFeatures.add(feature);
-                }
-            }
-            this.enabledFeaturesFromDb = enabledFeatures.toArray(EE_FEATURES[]::new);
-            this.enabledFeaturesValueReadFromDbTime = System.currentTimeMillis();
-        } else {
-            //Logging.debug(main, appIdentifier.getAsPublicTenantIdentifier(), "Returning feature flag from cache");
+            generation = this.enabledFeaturesCacheGeneration;
         }
-        return this.enabledFeaturesFromDb;
+        //Logging.debug(main, appIdentifier.getAsPublicTenantIdentifier(), "Reading feature flag from database");
+        KeyValueInfo keyValueInfo = StorageLayer.getStorage(this.appIdentifier.getAsPublicTenantIdentifier(), main)
+                .getKeyValue(this.appIdentifier.getAsPublicTenantIdentifier(), FEATURE_FLAG_KEY_IN_DB);
+        if (keyValueInfo == null) {
+            //Logging.debug(main, appIdentifier.getAsPublicTenantIdentifier(), "No feature flag set in db");
+            return new EE_FEATURES[]{};
+        }
+        JsonArray featuresArrayJson = new JsonParser().parse(keyValueInfo.value).getAsJsonArray();
+        List<EE_FEATURES> enabledFeatures = new ArrayList<>();
+        for (int i = 0; i < featuresArrayJson.size(); i++) {
+            EE_FEATURES feature = EE_FEATURES.getEnumFromString(featuresArrayJson.get(i).getAsString());
+            if (feature != null) {
+                enabledFeatures.add(feature);
+            }
+        }
+        EE_FEATURES[] featuresFromDb = enabledFeatures.toArray(EE_FEATURES[]::new);
+        synchronized (enabledFeaturesCacheLock) {
+            if (generation == this.enabledFeaturesCacheGeneration) {
+                this.enabledFeaturesFromDb = featuresFromDb;
+                this.enabledFeaturesValueReadFromDbTime = System.currentTimeMillis();
+            }
+        }
+        return featuresFromDb;
     }
 
     private void setLicenseKeyInDb(String key) throws StorageQueryException, TenantOrAppNotFoundException {
