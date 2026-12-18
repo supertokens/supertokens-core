@@ -84,11 +84,24 @@ public class OAuthTokenAPI extends WebserverAPI {
      * connection, this prevents connection-pool exhaustion even when the inner DB
      * transaction ({@code SELECT … FOR UPDATE}) spans several Hydra HTTP calls.
      *
-     * <p>Entries are never removed; their footprint is negligible compared to the
-     * sessions they represent.
+     * <p>An entry lives only while requests for its token hold or wait for the lock: the last one to leave removes
+     * it. The key holds the refresh token exactly as the request sent it, before the token is checked, so entries kept
+     * after their requests end would let the map grow with every distinct value sent.
      */
-    private static final ConcurrentHashMap<String, ReentrantLock> REFRESH_LOCKS =
+    private static final ConcurrentHashMap<String, RefreshLock> REFRESH_LOCKS =
             new ConcurrentHashMap<>();
+
+    /** A token's lock and the number of requests that hold or wait for it. */
+    private static final class RefreshLock extends ReentrantLock {
+        // Read and written only inside REFRESH_LOCKS.compute for this lock's key, which makes the count and the
+        // removal of the entry atomic.
+        private int users = 0;
+    }
+
+    /** For tests: the number of refresh tokens that have a lock entry right now. */
+    public static int refreshLocksForTesting() {
+        return REFRESH_LOCKS.size();
+    }
 
     /**
      * How long a non-rotating refresh waits, on this core, for its token's lock or for an identical refresh in flight
@@ -541,40 +554,50 @@ public class OAuthTokenAPI extends WebserverAPI {
             throws IOException, ServletException {
 
         String lockKey = appIdentifier.getAppId() + ":" + externalRefreshToken;
-        ReentrantLock lock = REFRESH_LOCKS.computeIfAbsent(lockKey, k -> new ReentrantLock());
-        boolean contended = lock.isLocked();
-        if (contended) {
-            Logging.debug(main, appIdentifier.getAsPublicTenantIdentifier(),
-                    "OAuth non-rotating refresh: lock contended for token ...'"
-                            + tokenSuffix(externalRefreshToken) + "' — queuing");
-        }
-        boolean acquired;
-        WAITING_REFRESHES.incrementAndGet();
+        RefreshLock lock = REFRESH_LOCKS.compute(lockKey, (k, existing) -> {
+            RefreshLock l = existing == null ? new RefreshLock() : existing;
+            l.users++;
+            return l;
+        });
         try {
-            acquired = lock.tryLock(deadlineNanos - System.nanoTime(), TimeUnit.NANOSECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new ServletException(e);
-        } finally {
-            WAITING_REFRESHES.decrementAndGet();
-        }
-        if (!acquired) {
-            // Fail fast instead of queuing without bound. This request never enters the DB transaction, so each core
-            // queues at most its lock holder on the FOR UPDATE row lock below (that wait is not covered by the limit).
-            return false;
-        }
-        try {
-            if (storage instanceof OAuthSQLStorage) {
-                handleNonRotatingRefresh(req, resp, appIdentifier, (OAuthSQLStorage) storage, oauthClient,
-                        externalRefreshToken, formFields, headers, iss, accessTokenUpdate, idTokenUpdate,
-                        useDynamicKey);
-            } else {
-                throw new IllegalStateException("invalid storage for OAuth");
+            boolean contended = lock.isLocked();
+            if (contended) {
+                Logging.debug(main, appIdentifier.getAsPublicTenantIdentifier(),
+                        "OAuth non-rotating refresh: lock contended for token ...'"
+                                + tokenSuffix(externalRefreshToken) + "' — queuing");
             }
+            boolean acquired;
+            WAITING_REFRESHES.incrementAndGet();
+            try {
+                acquired = lock.tryLock(deadlineNanos - System.nanoTime(), TimeUnit.NANOSECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new ServletException(e);
+            } finally {
+                WAITING_REFRESHES.decrementAndGet();
+            }
+            if (!acquired) {
+                // Fail fast instead of queuing without bound. This request never enters the DB transaction, so each
+                // core queues at most its lock holder on the FOR UPDATE row lock below (that wait is not covered by
+                // the limit).
+                return false;
+            }
+            try {
+                if (storage instanceof OAuthSQLStorage) {
+                    handleNonRotatingRefresh(req, resp, appIdentifier, (OAuthSQLStorage) storage, oauthClient,
+                            externalRefreshToken, formFields, headers, iss, accessTokenUpdate, idTokenUpdate,
+                            useDynamicKey);
+                } else {
+                    throw new IllegalStateException("invalid storage for OAuth");
+                }
+            } finally {
+                lock.unlock();
+            }
+            return true;
         } finally {
-            lock.unlock();
+            // Also for a request that gave up waiting: the last request to leave removes the entry.
+            REFRESH_LOCKS.compute(lockKey, (k, l) -> --l.users == 0 ? null : l);
         }
-        return true;
     }
 
     /**

@@ -523,6 +523,51 @@ public class OAuthNonRotatingRefreshConcurrencyTest {
         stop(process);
     }
 
+    /**
+     * Refreshes with many distinct refresh tokens leave no lock entry behind: the entry is keyed by the token as sent,
+     * before it is checked, so keeping it would let the map grow with every distinct value a caller sends. (The
+     * provider stub accepts any token; what is checked here is only what the core keeps afterwards.)
+     */
+    @Test
+    public void refreshesWithDistinctTokensLeaveNoLockBehind() throws Exception {
+        TestingProcessManager.TestingProcess process = startWithNonRotatingSession();
+        Main main = process.getProcess();
+        installProvider(false, 5000).releaseFirstExchange.countDown();
+
+        for (int i = 0; i < 20; i++) {
+            JsonObject body = refreshRequestBody();
+            body.getAsJsonObject("inputBody").addProperty("refresh_token", "st_rt_unknown_" + i);
+            OAuthAPIHelper.token(main, body);
+        }
+
+        assertEquals(0, OAuthTokenAPI.refreshLocksForTesting());
+        stop(process);
+    }
+
+    /**
+     * A token's lock entry stays while a request holds or waits for it, including one that gives up waiting, and is
+     * removed when the last of them ends.
+     */
+    @Test
+    public void lockEntryIsRemovedWhenItsLastRequestEnds() throws Exception {
+        TestingProcessManager.TestingProcess process = startWithNonRotatingSession();
+        Main main = process.getProcess();
+        installProvider(false, 500);
+
+        CompletableFuture<JsonObject> holder = startHolder(main);
+        assertEquals(1, OAuthTokenAPI.refreshLocksForTesting());
+
+        // Another scope, so it is not shared: it waits for the lock and gives up after the limit.
+        JsonObject other = OAuthAPIHelper.token(main, refreshRequestBody(CLIENT_SECRET, "openid"));
+        assertEquals(503, other.get("statusCode").getAsInt());
+        assertEquals("the holder still has the lock", 1, OAuthTokenAPI.refreshLocksForTesting());
+
+        provider.releaseFirstExchange.countDown();
+        assertEquals("OK", holder.get(20, TimeUnit.SECONDS).get("status").getAsString());
+        assertEquals(0, OAuthTokenAPI.refreshLocksForTesting());
+        stop(process);
+    }
+
     private static int statusCodeOfFailure(CompletableFuture<JsonObject> request) throws Exception {
         try {
             JsonObject response = request.get(20, TimeUnit.SECONDS);
