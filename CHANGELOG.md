@@ -12,6 +12,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   conflict checks as linking. A user that isn't a primary user yet is made one. Unlike linking them afterwards, this
   doesn't count the user as active.
 
+## [12.5.3]
+
+- Non-rotating OAuth refreshes (`POST /recipe/oauth/token`) no longer keep a lock entry for every refresh token
+  they were called with: a token's entry is removed when the last request for it ends.
+- Updates OpenTelemetry to 1.68.0 (instrumentation and javaagent 2.34.0) to fix CVE-2026-118259 in the docker
+  image.
+
 ## [12.5.2]
 
 - Non-rotating OAuth refreshes (`POST /recipe/oauth/token`) of one token: identical requests in flight at the same

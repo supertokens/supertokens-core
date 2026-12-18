@@ -322,64 +322,64 @@
 		"src":"https://repo.maven.apache.org/maven2/org/aspectj/aspectjrt/1.9.24/aspectjrt-1.9.24-sources.jar"
 	},
 	{
-		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-api/1.63.0/opentelemetry-api-1.63.0.jar",
-		"name":"opentelemetry-api 1.63.0",
-		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-api/1.63.0/opentelemetry-api-1.63.0-sources.jar"
+		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-api/1.68.0/opentelemetry-api-1.68.0.jar",
+		"name":"opentelemetry-api 1.68.0",
+		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-api/1.68.0/opentelemetry-api-1.68.0-sources.jar"
 	},
 	{
-		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-context/1.63.0/opentelemetry-context-1.63.0.jar",
-		"name":"opentelemetry-context 1.63.0",
-		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-context/1.63.0/opentelemetry-context-1.63.0-sources.jar"
+		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-context/1.68.0/opentelemetry-context-1.68.0.jar",
+		"name":"opentelemetry-context 1.68.0",
+		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-context/1.68.0/opentelemetry-context-1.68.0-sources.jar"
 	},
 	{
-		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-common/1.63.0/opentelemetry-common-1.63.0.jar",
-		"name":"opentelemetry-common 1.63.0",
-		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-common/1.63.0/opentelemetry-common-1.63.0-sources.jar"
+		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-common/1.68.0/opentelemetry-common-1.68.0.jar",
+		"name":"opentelemetry-common 1.68.0",
+		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-common/1.68.0/opentelemetry-common-1.68.0-sources.jar"
 	},
 	{
-		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-exporter-logging/1.63.0/opentelemetry-exporter-logging-1.63.0.jar",
-		"name":"opentelemetry-exporter-logging 1.63.0",
-		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-exporter-logging/1.63.0/opentelemetry-exporter-logging-1.63.0-sources.jar"
+		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-exporter-logging/1.68.0/opentelemetry-exporter-logging-1.68.0.jar",
+		"name":"opentelemetry-exporter-logging 1.68.0",
+		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-exporter-logging/1.68.0/opentelemetry-exporter-logging-1.68.0-sources.jar"
 	},
 	{
-		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-sdk/1.63.0/opentelemetry-sdk-1.63.0.jar",
-		"name":"opentelemetry-sdk 1.63.0",
-		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-sdk/1.63.0/opentelemetry-sdk-1.63.0-sources.jar"
+		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-sdk/1.68.0/opentelemetry-sdk-1.68.0.jar",
+		"name":"opentelemetry-sdk 1.68.0",
+		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-sdk/1.68.0/opentelemetry-sdk-1.68.0-sources.jar"
 	},
 	{
-		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-sdk-common/1.63.0/opentelemetry-sdk-common-1.63.0.jar",
-		"name":"opentelemetry-sdk-common 1.63.0",
-		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-sdk-common/1.63.0/opentelemetry-sdk-common-1.63.0-sources.jar"
+		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-sdk-common/1.68.0/opentelemetry-sdk-common-1.68.0.jar",
+		"name":"opentelemetry-sdk-common 1.68.0",
+		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-sdk-common/1.68.0/opentelemetry-sdk-common-1.68.0-sources.jar"
 	},
 	{
-		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-exporter-otlp/1.63.0/opentelemetry-exporter-otlp-1.63.0.jar",
-		"name":"opentelemetry-exporter-otlp 1.63.0",
-		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-exporter-otlp/1.63.0/opentelemetry-exporter-otlp-1.63.0-sources.jar"
+		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-exporter-otlp/1.68.0/opentelemetry-exporter-otlp-1.68.0.jar",
+		"name":"opentelemetry-exporter-otlp 1.68.0",
+		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-exporter-otlp/1.68.0/opentelemetry-exporter-otlp-1.68.0-sources.jar"
 	},
 	{
-		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-exporter-sender-okhttp/1.63.0/opentelemetry-exporter-sender-okhttp-1.63.0.jar",
-		"name":"opentelemetry-exporter-sender-okhttp 1.63.0",
-		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-exporter-sender-okhttp/1.63.0/opentelemetry-exporter-sender-okhttp-1.63.0-sources.jar"
+		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-exporter-sender-okhttp/1.68.0/opentelemetry-exporter-sender-okhttp-1.68.0.jar",
+		"name":"opentelemetry-exporter-sender-okhttp 1.68.0",
+		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-exporter-sender-okhttp/1.68.0/opentelemetry-exporter-sender-okhttp-1.68.0-sources.jar"
 	},
 	{
-		"jar":"https://repo.maven.apache.org/maven2/com/squareup/okhttp3/okhttp/5.3.2/okhttp-5.3.2.jar",
-		"name":"okhttp 5.3.2",
-		"src":"https://repo.maven.apache.org/maven2/com/squareup/okhttp3/okhttp/5.3.2/okhttp-5.3.2-sources.jar"
+		"jar":"https://repo.maven.apache.org/maven2/com/squareup/okhttp3/okhttp/5.5.1/okhttp-5.5.1.jar",
+		"name":"okhttp 5.5.1",
+		"src":"https://repo.maven.apache.org/maven2/com/squareup/okhttp3/okhttp/5.5.1/okhttp-5.5.1-sources.jar"
 	},
 	{
-		"jar":"https://repo.maven.apache.org/maven2/com/squareup/okhttp3/okhttp-jvm/5.3.2/okhttp-jvm-5.3.2.jar",
-		"name":"okhttp-jvm 5.3.2",
-		"src":"https://repo.maven.apache.org/maven2/com/squareup/okhttp3/okhttp-jvm/5.3.2/okhttp-jvm-5.3.2-sources.jar"
+		"jar":"https://repo.maven.apache.org/maven2/com/squareup/okhttp3/okhttp-jvm/5.5.1/okhttp-jvm-5.5.1.jar",
+		"name":"okhttp-jvm 5.5.1",
+		"src":"https://repo.maven.apache.org/maven2/com/squareup/okhttp3/okhttp-jvm/5.5.1/okhttp-jvm-5.5.1-sources.jar"
 	},
 	{
-		"jar":"https://repo.maven.apache.org/maven2/com/squareup/okio/okio/3.16.4/okio-3.16.4.jar",
-		"name":"okio 3.16.4",
-		"src":"https://repo.maven.apache.org/maven2/com/squareup/okio/okio/3.16.4/okio-3.16.4-sources.jar"
+		"jar":"https://repo.maven.apache.org/maven2/com/squareup/okio/okio/3.18.1/okio-3.18.1.jar",
+		"name":"okio 3.18.1",
+		"src":"https://repo.maven.apache.org/maven2/com/squareup/okio/okio/3.18.1/okio-3.18.1-sources.jar"
 	},
 	{
-		"jar":"https://repo.maven.apache.org/maven2/com/squareup/okio/okio-jvm/3.16.4/okio-jvm-3.16.4.jar",
-		"name":"okio-jvm 3.16.4",
-		"src":"https://repo.maven.apache.org/maven2/com/squareup/okio/okio-jvm/3.16.4/okio-jvm-3.16.4-sources.jar"
+		"jar":"https://repo.maven.apache.org/maven2/com/squareup/okio/okio-jvm/3.18.1/okio-jvm-3.18.1.jar",
+		"name":"okio-jvm 3.18.1",
+		"src":"https://repo.maven.apache.org/maven2/com/squareup/okio/okio-jvm/3.18.1/okio-jvm-3.18.1-sources.jar"
 	},
 	{
 		"jar":"https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/2.2.21/kotlin-stdlib-2.2.21.jar",
@@ -387,34 +387,34 @@
 		"src":"https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/2.2.21/kotlin-stdlib-2.2.21-sources.jar"
 	},
 	{
-		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-exporter-common/1.63.0/opentelemetry-exporter-common-1.63.0.jar",
-		"name":"opentelemetry-exporter-common 1.63.0",
-		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-exporter-common/1.63.0/opentelemetry-exporter-common-1.63.0-sources.jar"
+		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-exporter-common/1.68.0/opentelemetry-exporter-common-1.68.0.jar",
+		"name":"opentelemetry-exporter-common 1.68.0",
+		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-exporter-common/1.68.0/opentelemetry-exporter-common-1.68.0-sources.jar"
 	},
 	{
-		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-sdk-trace/1.63.0/opentelemetry-sdk-trace-1.63.0.jar",
-		"name":"opentelemetry-sdk-trace 1.63.0",
-		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-sdk-trace/1.63.0/opentelemetry-sdk-trace-1.63.0-sources.jar"
+		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-sdk-trace/1.68.0/opentelemetry-sdk-trace-1.68.0.jar",
+		"name":"opentelemetry-sdk-trace 1.68.0",
+		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-sdk-trace/1.68.0/opentelemetry-sdk-trace-1.68.0-sources.jar"
 	},
 	{
-		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-sdk-metrics/1.63.0/opentelemetry-sdk-metrics-1.63.0.jar",
-		"name":"opentelemetry-sdk-metrics 1.63.0",
-		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-sdk-metrics/1.63.0/opentelemetry-sdk-metrics-1.63.0-sources.jar"
+		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-sdk-metrics/1.68.0/opentelemetry-sdk-metrics-1.68.0.jar",
+		"name":"opentelemetry-sdk-metrics 1.68.0",
+		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-sdk-metrics/1.68.0/opentelemetry-sdk-metrics-1.68.0-sources.jar"
 	},
 	{
-		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-sdk-logs/1.63.0/opentelemetry-sdk-logs-1.63.0.jar",
-		"name":"opentelemetry-sdk-logs 1.63.0",
-		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-sdk-logs/1.63.0/opentelemetry-sdk-logs-1.63.0-sources.jar"
+		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-sdk-logs/1.68.0/opentelemetry-sdk-logs-1.68.0.jar",
+		"name":"opentelemetry-sdk-logs 1.68.0",
+		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-sdk-logs/1.68.0/opentelemetry-sdk-logs-1.68.0-sources.jar"
 	},
 	{
-		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-exporter-otlp-common/1.63.0/opentelemetry-exporter-otlp-common-1.63.0.jar",
-		"name":"opentelemetry-exporter-otlp-common 1.63.0",
-		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-exporter-otlp-common/1.63.0/opentelemetry-exporter-otlp-common-1.63.0-sources.jar"
+		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-exporter-otlp-common/1.68.0/opentelemetry-exporter-otlp-common-1.68.0.jar",
+		"name":"opentelemetry-exporter-otlp-common 1.68.0",
+		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-exporter-otlp-common/1.68.0/opentelemetry-exporter-otlp-common-1.68.0-sources.jar"
 	},
 	{
-		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/semconv/opentelemetry-semconv/1.42.0/opentelemetry-semconv-1.42.0.jar",
-		"name":"opentelemetry-semconv 1.42.0",
-		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/semconv/opentelemetry-semconv/1.42.0/opentelemetry-semconv-1.42.0-sources.jar"
+		"jar":"https://repo.maven.apache.org/maven2/io/opentelemetry/semconv/opentelemetry-semconv/1.45.0/opentelemetry-semconv-1.45.0.jar",
+		"name":"opentelemetry-semconv 1.45.0",
+		"src":"https://repo.maven.apache.org/maven2/io/opentelemetry/semconv/opentelemetry-semconv/1.45.0/opentelemetry-semconv-1.45.0-sources.jar"
 	}
 ]
 }
