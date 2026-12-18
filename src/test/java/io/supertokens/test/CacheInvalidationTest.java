@@ -51,7 +51,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -340,27 +339,11 @@ public class CacheInvalidationTest {
             // a change no message tells of yet
             StorageLayer.getMultitenancyStorage(a.getProcess()).overwriteTenantConfig(tenantConfig(app, true));
 
-            // what a storage reload on the other core does under the resource distributor lock: its storages are
-            // cleared and then put back (the same objects, so the listener keeps its connection). The message
-            // naming the app arrives in between.
-            ResourceDistributor resources = coreB.getResourceDistributor();
-            resources.withResourceDistributorLock(() -> {
-                Map<ResourceDistributor.KeyClass, ResourceDistributor.SingletonResource> storages =
-                        new HashMap<>(resources.getAllResourcesWithResourceKey(StorageLayer.RESOURCE_KEY));
-                resources.clearAllResourcesWithResourceKey(StorageLayer.RESOURCE_KEY);
-                try {
-                    publish(a.getProcess(), "1|not-a-core|tc||ci-during-reload|public");
-                    Thread.sleep(1000);
-                } catch (Exception e) {
-                    throw new IllegalStateException(e);
-                } finally {
-                    for (Map.Entry<ResourceDistributor.KeyClass, ResourceDistributor.SingletonResource> storage :
-                            storages.entrySet()) {
-                        resources.setResource(storage.getKey().getTenantIdentifier(), StorageLayer.RESOURCE_KEY,
-                                storage.getValue());
-                    }
-                }
-                return null;
+            // the message naming the app arrives while the other core's storages are being reloaded (the same
+            // storage objects are put back, so the listener keeps its connection)
+            whileTheStoragesAreBeingReloaded(coreB, () -> {
+                publish(a.getProcess(), "1|not-a-core|tc||ci-during-reload|public");
+                Thread.sleep(1000);
             });
 
             waitUntil("the other core has the change the message named",
@@ -371,6 +354,98 @@ public class CacheInvalidationTest {
             assertNotNull(a.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
             assertNotNull(b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
         }
+    }
+
+    // The reload after a reconnect is what covers the messages lost while not listening, so it must happen also
+    // when the listener reconnects while the storages are being reloaded.
+    @Test
+    public void aReconnectWhileTheStoragesAreBeingReloadedStillReloads() throws Exception {
+        TestingProcessManager.TestingProcess a = startCore(true);
+        TestingProcessManager.TestingProcess b = startCore(true);
+        try {
+            if (!usesPostgres(a)) {
+                return;
+            }
+            awaitListening(a);
+            awaitListening(b);
+            Main coreB = b.getProcess();
+            awaitFirstReload(b);
+
+            // an app written without the message: only reconnecting can tell the other core
+            TenantIdentifier app = new TenantIdentifier(null, "ci-reconnect-during-reload", null);
+            StorageLayer.getMultitenancyStorage(a.getProcess()).createTenant(tenantConfig(app, true));
+            ((MultitenancyStorage) StorageLayer.getBaseStorage(a.getProcess())).addTenantIdInTargetStorage(app);
+
+            ProcessState.getInstance(coreB).clear();
+            whileTheStoragesAreBeingReloaded(coreB, () -> {
+                assertTrue(terminateListenerConnections(a.getProcess()) >= 2);
+                awaitListening(b);
+            });
+            waitUntil("the other core has the app after reconnecting", () -> tenantIn(coreB, app) != null);
+        } finally {
+            a.kill();
+            b.kill();
+            assertNotNull(a.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+            assertNotNull(b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+        }
+    }
+
+    // Applying an enabled features message looks the app's storage up. If that happens while the storages are
+    // being reloaded, the app must not be taken for a deleted one: its features would stay cached for hours.
+    @Test
+    public void anEnabledFeaturesMessageAppliedWhileTheStoragesAreBeingReloadedIsNotLost() throws Exception {
+        TestingProcessManager.TestingProcess a = startCore(false);
+        TestingProcessManager.TestingProcess b = startCore(false);
+        try {
+            if (!usesPostgres(a)) {
+                return;
+            }
+            awaitListening(a);
+            awaitListening(b);
+            Main coreB = b.getProcess();
+            awaitFirstReload(b);
+            // a stored value, read once, so the other core caches "no features"
+            writeEnabledFeatures(a.getProcess(), "[]", false);
+            assertEquals(0, FeatureFlag.getInstance(coreB).getEnabledFeatures().length);
+            ProcessState.getInstance(coreB).clear();
+
+            whileTheStoragesAreBeingReloaded(coreB, () -> {
+                writeEnabledFeatures(a.getProcess(), "[\"MULTI_TENANCY\"]", true);
+                // the message is applied on a thread of its own, after a short delay: wait until that has got
+                // to the storage lookup (where it waits for the lock) or, if it does not wait, has finished
+                b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.CACHE_INVALIDATION_APPLIED, 3000);
+            });
+            waitUntil("the other core has the feature", () -> hasMultitenancy(coreB));
+        } finally {
+            a.kill();
+            b.kill();
+            assertNotNull(a.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+            assertNotNull(b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+        }
+    }
+
+    private interface Action {
+        void run() throws Exception;
+    }
+
+    // Runs the action in the state StorageLayer.loadAllTenantStorage is in halfway through: the resource lock is
+    // held and the storages are out of the resource distributor; they are put back before the lock is released.
+    private static void whileTheStoragesAreBeingReloaded(Main main, Action action) throws Exception {
+        ResourceDistributor resources = main.getResourceDistributor();
+        resources.withResourceDistributorLock(() -> {
+            Map<ResourceDistributor.KeyClass, ResourceDistributor.SingletonResource> storages =
+                    resources.getAllResourcesWithResourceKey(StorageLayer.RESOURCE_KEY);
+            resources.clearAllResourcesWithResourceKey(StorageLayer.RESOURCE_KEY);
+            try {
+                action.run();
+            } catch (Exception e) {
+                throw new ResourceDistributor.FuncException(e);
+            } finally {
+                storages.forEach((key, storage) -> resources.setResource(key.getTenantIdentifier(),
+                        StorageLayer.RESOURCE_KEY, storage));
+            }
+            return null;
+        });
     }
 
     @Test
