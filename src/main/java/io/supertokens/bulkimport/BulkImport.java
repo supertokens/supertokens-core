@@ -241,9 +241,6 @@ public class BulkImport {
      * the group wasn't in, one {@code tenant_association} event is recorded, which is the same net effect on the
      * per-tenant user counts as importing the login method as a new user and then linking it.
      */
-    @UnauditedTransaction(justification = "Bulk-import proxy transaction on one held connection, like importUser: "
-            + "the lifecycle events are written by emitImportIntoExistingUserLifecycleEvents through "
-            + "startAuditedTransaction on that same connection, so they commit or roll back with the import.")
     public static synchronized AuthRecipeUserInfo importLoginMethodsIntoExistingUser(Main main,
             AppIdentifier appIdentifier, BulkImportUser user, String primaryUserId)
             throws StorageQueryException, InvalidConfigException, IOException, TenantOrAppNotFoundException,
@@ -256,7 +253,10 @@ public class BulkImport {
         try (BulkImportProxyStoragePools pools = BulkImportProxyStoragePools.openForApp(main, appIdentifier, 1);
              BulkImportWorkerStorages storages = pools.createStoragesForWorker()) {
             BulkImportProxySQLStorage bulkImportProxyStorage = storages.forTenant(firstTenantIdentifier);
-            return bulkImportProxyStorage.startTransaction(con -> {
+            // The proxy storage holds one connection and commits only on commitTransactionForBulkImportProxyStorage
+            // (its commitTransaction does nothing), so the nested transactions below, the audited one that writes
+            // the tenant_association events included, all commit or roll back together with this one.
+            return ((ActivityLogSQLStorage) bulkImportProxyStorage).startAuditedTransaction(appIdentifier, con -> {
                 try {
                     importIntoExistingUserSteps(main, appIdentifier, bulkImportProxyStorage, con, user,
                             primaryUserId);
@@ -267,7 +267,9 @@ public class BulkImport {
                             primaryUserId);
                     io.supertokens.useridmapping.UserIdMapping.populateExternalUserIdForUsers(main, appIdentifier,
                             bulkImportProxyStorage, new AuthRecipeUserInfo[] { updatedUser });
-                    return updatedUser;
+                    return AuditedResult.withoutAudit(updatedUser, "The audit events of this import are the "
+                            + "tenant_association events, written by emitImportIntoExistingUserLifecycleEvents in a "
+                            + "nested audited transaction on this connection; this transaction adds none of its own.");
                 } catch (StorageTransactionLogicException e) {
                     bulkImportProxyStorage.rollbackTransactionForBulkImportProxyStorage();
                     throw e;
