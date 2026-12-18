@@ -133,6 +133,10 @@ public class ProcessState extends ResourceDistributor.SingletonResource {
         // A request was rejected with 429 by the per-CUD in-flight concurrency cap (the pool was saturated and
         // the connection URI domain was over its max_concurrent_requests_per_cud). Testing-only signal.
         CONCURRENT_REQUEST_LIMIT_HIT,
+        // CacheInvalidation: a storage subscription started listening (also after a reconnect), and a batch of
+        // cache invalidation messages was applied, respectively. Testing-only signals.
+        CACHE_INVALIDATION_LISTENING,
+        CACHE_INVALIDATION_APPLIED,
         // SAML userinfo for a client without an attribute mapping: the default-list resolution would have given a
         // different id / sub or email than the built-in chain that was returned. Logged as a WARN line too.
         SAML_ATTRIBUTE_MAPPING_COMPARISON_MISMATCH

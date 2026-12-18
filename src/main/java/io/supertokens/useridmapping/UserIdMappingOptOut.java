@@ -16,6 +16,7 @@
 
 package io.supertokens.useridmapping;
 
+import io.supertokens.cacheInvalidation.CacheInvalidation;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import io.supertokens.Main;
@@ -419,7 +420,7 @@ public class UserIdMappingOptOut extends ResourceDistributor.SingletonResource {
             // the commit that follows it here then has nothing left to commit
             ((ActivityLogSQLStorage) base).startAuditedTransaction(newTenant.tenantIdentifier.toAppIdentifier(),
                     baseCon -> {
-                        lockCheckAndWrite(base, baseCon, newTenant,
+                        lockCheckAndWrite(main, base, baseCon, newTenant,
                                 mappingChecks(main, base, baseCon, newTenant, targets), 0);
                         return AuditedResult.withoutAudit(null, TENANT_CONFIG_WRITE_NOT_AUDITED);
                     });
@@ -486,7 +487,7 @@ public class UserIdMappingOptOut extends ResourceDistributor.SingletonResource {
         return groups;
     }
 
-    private static void lockCheckAndWrite(MultitenancySQLStorage base, TransactionConnection baseCon,
+    private static void lockCheckAndWrite(Main main, MultitenancySQLStorage base, TransactionConnection baseCon,
                                           TenantConfig newTenant, List<List<MappingCheck>> groups, int index)
             throws StorageQueryException, StorageTransactionLogicException {
         if (index == groups.size()) {
@@ -495,6 +496,7 @@ public class UserIdMappingOptOut extends ResourceDistributor.SingletonResource {
             } catch (TenantOrAppNotFoundException | DuplicateThirdPartyIdException | DuplicateClientTypeException e) {
                 throw new StorageTransactionLogicException(e);
             }
+            CacheInvalidation.publishTenantConfigChange_Transaction(main, base, baseCon, newTenant.tenantIdentifier);
             base.commitTransaction(baseCon);
             return;
         }
@@ -502,7 +504,7 @@ public class UserIdMappingOptOut extends ResourceDistributor.SingletonResource {
         Storage storage = group.get(0).storage();
         if (isSameDatabase(storage, base)) {
             lockAndAssertNoMappings((UserIdMappingSQLStorage) base, baseCon, group);
-            lockCheckAndWrite(base, baseCon, newTenant, groups, index + 1);
+            lockCheckAndWrite(main, base, baseCon, newTenant, groups, index + 1);
             return;
         }
         UserIdMappingSQLStorage mappingStorage = (UserIdMappingSQLStorage) storage;
@@ -510,7 +512,7 @@ public class UserIdMappingOptOut extends ResourceDistributor.SingletonResource {
         // write has committed
         ((ActivityLogSQLStorage) storage).startAuditedTransaction(group.get(0).appIdentifier(), con -> {
             lockAndAssertNoMappings(mappingStorage, con, group);
-            lockCheckAndWrite(base, baseCon, newTenant, groups, index + 1);
+            lockCheckAndWrite(main, base, baseCon, newTenant, groups, index + 1);
             return AuditedResult.withoutAudit(null, "Holds the mapping-creation lock in another database for a "
                     + "tenant config write; " + TENANT_CONFIG_WRITE_NOT_AUDITED);
         });
