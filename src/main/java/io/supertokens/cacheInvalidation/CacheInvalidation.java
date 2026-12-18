@@ -416,9 +416,26 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
     private Set<AppIdentifier> appsToReloadFeaturesOf(Map<AppIdentifier, Set<String>> appsNamed,
                                                       Set<String> userPools)
             throws ResourceDistributor.FuncException {
+        // A message names whatever app its sender wrote, and looking up an app this core doesn't have walks every
+        // resource before it fails. So the named apps are first checked against this core's tenant list, which is
+        // read without a lock: under the lock only apps this core has are looked up, and with none of them (and
+        // no database to reload every app of) the lock isn't taken at all.
+        Set<AppIdentifier> appsOfThisCore = new HashSet<>();
+        for (TenantConfig tenant : MultitenancyHelper.getInstance(main).getAllTenants()) {
+            appsOfThisCore.add(tenant.tenantIdentifier.toAppIdentifier());
+        }
+        Map<AppIdentifier, Set<String>> knownAppsNamed = new HashMap<>();
+        for (Map.Entry<AppIdentifier, Set<String>> named : appsNamed.entrySet()) {
+            if (appsOfThisCore.contains(named.getKey())) {
+                knownAppsNamed.put(named.getKey(), named.getValue());
+            }
+        }
+        if (knownAppsNamed.isEmpty() && userPools.isEmpty()) {
+            return new HashSet<>();
+        }
         return main.getResourceDistributor().withResourceDistributorLock(() -> {
             Set<AppIdentifier> apps = new HashSet<>();
-            for (Map.Entry<AppIdentifier, Set<String>> named : appsNamed.entrySet()) {
+            for (Map.Entry<AppIdentifier, Set<String>> named : knownAppsNamed.entrySet()) {
                 // only where a core publishes it: on the database the app's enabled features are stored in
                 try {
                     Storage storage = StorageLayer.getStorage(named.getKey().getAsPublicTenantIdentifier(), main);

@@ -449,6 +449,46 @@ public class CacheInvalidationTest {
     }
 
     @Test
+    public void enabledFeaturesMessagesNamingAppsThisCoreDoesNotHaveDoNotWaitForTheResourceLock() throws Exception {
+        TestingProcessManager.TestingProcess a = startCore(false);
+        TestingProcessManager.TestingProcess b = startCore(false);
+        try {
+            if (!usesPostgres(a)) {
+                return;
+            }
+            awaitListening(a);
+            awaitListening(b);
+            Main coreB = b.getProcess();
+            awaitFirstReload(b);
+            Thread.sleep(1500);
+            ProcessState.getInstance(coreB).clear();
+
+            // what any role that can connect to the database can send: apps that don't exist, on an unknown
+            // connection URI domain and on the default one. Looking each up would walk every resource under the
+            // lock the tenant writes and the config sync of that core need.
+            CountDownLatch release = new CountDownLatch(1);
+            holdResourceLockUntil(coreB, release);
+            try {
+                String[] messages = new String[200];
+                for (int i = 0; i < messages.length; i++) {
+                    messages[i] = i % 2 == 0 ? "1|not-a-core|ff|no-such-domain-" + i + ".example|public"
+                            : "1|not-a-core|ff||no-such-app-" + i;
+                }
+                publish(a.getProcess(), messages);
+                assertNotNull("the messages were applied without waiting for the resource lock",
+                        b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.CACHE_INVALIDATION_APPLIED, 5000));
+            } finally {
+                release.countDown();
+            }
+        } finally {
+            a.kill();
+            b.kill();
+            assertNotNull(a.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+            assertNotNull(b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+        }
+    }
+
+    @Test
     public void tenantsNamedInOneBatchAreReloadedTogether() throws Exception {
         TestingProcessManager.TestingProcess a = startCore(true);
         TestingProcessManager.TestingProcess b = startCore(true);
