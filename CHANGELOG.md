@@ -14,6 +14,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Any role that can connect to the database can send such a message; it cannot change data, only make an instance
   reload, which an instance does at most about once a second.
 
+## [12.5.3]
+
+- Non-rotating OAuth refreshes (`POST /recipe/oauth/token`) no longer keep a lock entry for every refresh token
+  they were called with: a token's entry is removed when the last request for it ends.
+- Updates OpenTelemetry to 1.68.0 (instrumentation and javaagent 2.34.0) to fix CVE-2026-118259 in the docker
+  image.
+
 ## [12.5.2]
 
 - Non-rotating OAuth refreshes (`POST /recipe/oauth/token`) of one token: identical requests in flight at the same
