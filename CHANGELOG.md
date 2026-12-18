@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [12.5.4]
+
+- Reloading the tenants' storages no longer leaves a moment in which a tenant's storage, the base one included, is
+  missing for code that reads it without the lock (requests could fail with "tenant not found" while tenants were
+  being added or changed).
+
 ## [12.5.3]
 
 - Non-rotating OAuth refreshes (`POST /recipe/oauth/token`) no longer keep a lock entry for every refresh token

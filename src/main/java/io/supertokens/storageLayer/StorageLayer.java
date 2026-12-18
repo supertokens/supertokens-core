@@ -305,7 +305,11 @@ public class StorageLayer extends ResourceDistributor.SingletonResource {
                     String uniqueId = userPoolId + "~" + connectionPoolId;
                     idToExistingStorageLayerMap.put(uniqueId, currStorageLayer);
                 }
-                main.getResourceDistributor().clearAllResourcesWithResourceKey(RESOURCE_KEY);
+                // The new storages are put in with replaceResourcesWithResourceKey after the loop, not by clearing
+                // them all and adding them back one by one: storages are read without the lock, and a read in
+                // between would find a tenant's storage (even the base one) missing.
+                Map<ResourceDistributor.KeyClass, ResourceDistributor.SingletonResource> newResources =
+                        new HashMap<>();
 
                 Set<String> uniquePoolsInUse = new HashSet<>();
 
@@ -321,11 +325,12 @@ public class StorageLayer extends ResourceDistributor.SingletonResource {
 
                     resourceKeyToStorageMap.get(key).setLogLevels(Config.getBaseConfig(main).getLogLevels(main));
 
-                    main.getResourceDistributor().setResource(key.getTenantIdentifier(), RESOURCE_KEY,
+                    newResources.put(new ResourceDistributor.KeyClass(key.getTenantIdentifier(), RESOURCE_KEY),
                             new StorageLayer(resourceKeyToStorageMap.get(key)));
 
                     uniquePoolsInUse.add(uniqueId);
                 }
+                main.getResourceDistributor().replaceResourcesWithResourceKey(RESOURCE_KEY, newResources);
 
                 for (ResourceDistributor.KeyClass key : existingStorageMap.keySet()) {
                     Storage existingStorage = ((StorageLayer) existingStorageMap.get(key)).storage;
