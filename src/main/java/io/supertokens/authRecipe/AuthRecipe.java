@@ -81,7 +81,7 @@ public class AuthRecipe {
      * the primary/recipe user-to-tenant mapping. A group whose user no longer exists (e.g. a member deleted
      * earlier in the same transaction) is present in no tenants.
      */
-    private static GroupPresence groupPresenceInTransaction(AuthRecipeSQLStorage authRecipeStorage,
+    public static GroupPresence groupPresenceInTransaction(AuthRecipeSQLStorage authRecipeStorage,
                                                             AppIdentifier appIdentifier, TransactionConnection con,
                                                             String groupUserId) throws StorageQueryException {
         AuthRecipeUserInfo info = authRecipeStorage.getPrimaryUserById_Transaction(appIdentifier, con, groupUserId);
