@@ -633,6 +633,14 @@ public class EEFeatureFlag implements io.supertokens.featureflag.EEFeatureFlagIn
             try {
                 ((ActivityLogSQLStorage) sqlStorage).startAuditedTransaction(this.appIdentifier, con -> {
                     try {
+                        // the license check writes the features of every app daily and after each start; only a
+                        // change is written and announced, so the other instances don't reload for nothing
+                        KeyValueInfo stored = sqlStorage.getKeyValue_Transaction(
+                                this.appIdentifier.getAsPublicTenantIdentifier(), con, FEATURE_FLAG_KEY_IN_DB);
+                        if (stored != null && value.value.equals(stored.value)) {
+                            return AuditedResult.withoutAudit(null, "nothing is written: the enabled features "
+                                    + "stored for the app are already these.");
+                        }
                         sqlStorage.setKeyValue_Transaction(this.appIdentifier.getAsPublicTenantIdentifier(), con,
                                 FEATURE_FLAG_KEY_IN_DB, value);
                     } catch (TenantOrAppNotFoundException e) {

@@ -24,6 +24,7 @@ import io.supertokens.cacheInvalidation.CacheInvalidation;
 import io.supertokens.cronjobs.CronTaskTest;
 import io.supertokens.emailpassword.EmailPassword;
 import io.supertokens.cronjobs.syncCoreConfigWithDb.SyncCoreConfigWithDb;
+import io.supertokens.featureflag.EEFeatureFlagInterface;
 import io.supertokens.featureflag.EE_FEATURES;
 import io.supertokens.featureflag.FeatureFlag;
 import io.supertokens.featureflag.FeatureFlagTestContent;
@@ -264,6 +265,115 @@ public class CacheInvalidationTest {
             TenantIdentifier app = new TenantIdentifier(null, "ci-flood", null);
             Multitenancy.addNewOrUpdateAppOrTenant(a.getProcess(), tenantConfig(app, true), false);
             waitUntil("the other core has the new app", () -> tenantIn(coreB, app) != null);
+        } finally {
+            a.kill();
+            b.kill();
+            assertNotNull(a.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+            assertNotNull(b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+        }
+    }
+
+    @Test
+    public void aTenantMessageReloadsOnlyTheTenantItNames() throws Exception {
+        TestingProcessManager.TestingProcess a = startCore(true);
+        TestingProcessManager.TestingProcess b = startCore(true);
+        try {
+            if (!usesPostgres(a)) {
+                return;
+            }
+            awaitListening(a);
+            awaitListening(b);
+            Main coreB = b.getProcess();
+            TenantIdentifier named = new TenantIdentifier(null, "ci-named", null);
+            TenantIdentifier other = new TenantIdentifier(null, "ci-other", null);
+            Multitenancy.addNewOrUpdateAppOrTenant(a.getProcess(), tenantConfig(named, false), false);
+            Multitenancy.addNewOrUpdateAppOrTenant(a.getProcess(), tenantConfig(other, false), false);
+            waitUntil("the other core has both apps",
+                    () -> tenantIn(coreB, named) != null && tenantIn(coreB, other) != null);
+            Thread.sleep(1500);
+
+            // a change no message tells of, then a message about the other app
+            StorageLayer.getMultitenancyStorage(a.getProcess()).overwriteTenantConfig(tenantConfig(other, true));
+            ProcessState.getInstance(coreB).clear();
+            publish(a.getProcess(), "1|not-a-core|tc||ci-named|public");
+            assertNotNull(b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.CACHE_INVALIDATION_APPLIED, 5000));
+            // only the app the message names was compared with the database
+            assertFalse(tenantIn(coreB, other).emailPasswordConfig.enabled);
+
+            publish(a.getProcess(), "1|not-a-core|tc||ci-other|public");
+            waitUntil("the other core has the named app's change",
+                    () -> tenantIn(coreB, other).emailPasswordConfig.enabled);
+        } finally {
+            a.kill();
+            b.kill();
+            assertNotNull(a.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+            assertNotNull(b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+        }
+    }
+
+    @Test
+    public void moreTenantMessagesThanAreRememberedRefreshEveryTenant() throws Exception {
+        TestingProcessManager.TestingProcess a = startCore(true);
+        TestingProcessManager.TestingProcess b = startCore(true);
+        try {
+            if (!usesPostgres(a)) {
+                return;
+            }
+            awaitListening(a);
+            awaitListening(b);
+            Main coreB = b.getProcess();
+            TenantIdentifier app = new TenantIdentifier(null, "ci-unnamed", null);
+            Multitenancy.addNewOrUpdateAppOrTenant(a.getProcess(), tenantConfig(app, false), false);
+            waitUntil("the other core has the app", () -> tenantIn(coreB, app) != null);
+            Thread.sleep(1500);
+
+            // a change no message names the app of
+            StorageLayer.getMultitenancyStorage(a.getProcess()).overwriteTenantConfig(tenantConfig(app, true));
+
+            // more tenants than are remembered one by one (20), none of which exists
+            String[] messages = new String[30];
+            for (int i = 0; i < messages.length; i++) {
+                messages[i] = "1|not-a-core|tc||no-such-app-" + i + "|public";
+            }
+            publish(a.getProcess(), messages);
+            waitUntil("the other core refreshed every tenant", () -> tenantIn(coreB, app).emailPasswordConfig.enabled);
+        } finally {
+            a.kill();
+            b.kill();
+            assertNotNull(a.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+            assertNotNull(b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+        }
+    }
+
+    @Test
+    public void aLicenseSyncThatChangesNothingSendsNoMessage() throws Exception {
+        TestingProcessManager.TestingProcess a = startCore(false);
+        TestingProcessManager.TestingProcess b = startCore(false);
+        try {
+            if (!usesPostgres(a)) {
+                return;
+            }
+            awaitListening(a);
+            awaitListening(b);
+            Main coreB = b.getProcess();
+            awaitFirstReload(b);
+            EEFeatureFlagInterface eeFeatureFlag = FeatureFlag.getInstance(a.getProcess()).getEeFeatureFlagInstance();
+            if (eeFeatureFlag == null) {
+                return;
+            }
+            // without a license the sync stores no features; a different stored value makes the first one a change
+            writeEnabledFeatures(a.getProcess(), "[\"MULTI_TENANCY\"]", false);
+            Thread.sleep(1500);
+            ProcessState.getInstance(coreB).clear();
+            eeFeatureFlag.syncFeatureFlagWithLicenseKey();
+            assertNotNull(b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.CACHE_INVALIDATION_APPLIED, 5000));
+
+            Thread.sleep(1500);
+            ProcessState.getInstance(coreB).clear();
+            eeFeatureFlag.syncFeatureFlagWithLicenseKey();
+            Thread.sleep(1500);
+            assertNull(ProcessState.getInstance(coreB)
+                    .getLastEventByName(ProcessState.PROCESS_STATE.CACHE_INVALIDATION_APPLIED));
         } finally {
             a.kill();
             b.kill();

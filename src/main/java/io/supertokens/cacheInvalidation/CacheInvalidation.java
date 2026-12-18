@@ -59,7 +59,8 @@ import java.util.concurrent.locks.ReentrantLock;
  * <p>Nothing tells who sent a message: PostgreSQL lets any role that can connect to the database send one. A message
  * can only make the receiver reload, so what is bounded here is how often it reloads: the next reload starts no
  * sooner than {@link #MIN_APPLY_INTERVAL_MS} after the previous one ended, and at most
- * {@link #MAX_FEATURE_FLAG_APPS_PENDING} apps are remembered one by one. A message is also acted on only for what
+ * {@link #MAX_FEATURE_FLAG_APPS_PENDING} apps and {@link #MAX_TENANTS_PENDING} tenants are remembered one by one. A
+ * message is also acted on only for what
  * the database it arrived on holds, which is where a core publishes it: the tenant configs on the base database,
  * an app's enabled features on the app's own database. So a role of one tenant's database cannot make the core
  * reload the tenant list or the enabled features of apps in other databases.
@@ -73,6 +74,10 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
     static final long DEBOUNCE_MS = 200;
     static final long MIN_APPLY_INTERVAL_MS = 1000;
     static final int MAX_FEATURE_FLAG_APPS_PENDING = 1000;
+    // a tenant message names the tenant that changed, and up to this many are reloaded one by one, the way the
+    // core that made the change reloads it; beyond that, or when no tenant is named, the whole tenant list is
+    // refreshed once instead
+    static final int MAX_TENANTS_PENDING = 20;
     private static final long SHUTDOWN_WAIT_SECONDS = 10;
 
     private final Main main;
@@ -84,7 +89,8 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
     private final ReentrantLock subscriptionsLock = new ReentrantLock();
 
     private final ReentrantLock pendingLock = new ReentrantLock();
-    private boolean tenantConfigsPending = false;
+    private boolean allTenantConfigsPending = false;
+    private final Set<TenantIdentifier> tenantsPending = new LinkedHashSet<>();
     // app -> the user pools (databases) on which a message named it
     private final Map<AppIdentifier, Set<String>> featureFlagAppsPending = new HashMap<>();
     private final Set<String> featureFlagUserPoolsPending = new HashSet<>();
@@ -273,7 +279,15 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
             } else if (TENANT_CONFIG.equals(parts[2])) {
                 // the tenant configs live in the base database only; a core never publishes this anywhere else
                 if (isBaseDatabase()) {
-                    schedule(() -> tenantConfigsPending = true);
+                    TenantIdentifier tenant = parts.length >= 6
+                            ? new TenantIdentifier(parts[3], parts[4], parts[5]) : null;
+                    schedule(() -> {
+                        if (tenant != null && tenantsPending.size() < MAX_TENANTS_PENDING) {
+                            tenantsPending.add(tenant);
+                        } else {
+                            allTenantConfigsPending = true;
+                        }
+                    });
                 }
             }
         }
@@ -290,7 +304,7 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
             schedule(() -> {
                 featureFlagUserPoolsPending.add(userPoolId);
                 if (isBase) {
-                    tenantConfigsPending = true;
+                    allTenantConfigsPending = true;
                 }
             });
         }
@@ -317,7 +331,8 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
         if (shutDown || applyScheduled) {
             return;
         }
-        if (!tenantConfigsPending && featureFlagAppsPending.isEmpty() && featureFlagUserPoolsPending.isEmpty()) {
+        if (!allTenantConfigsPending && tenantsPending.isEmpty() && featureFlagAppsPending.isEmpty()
+                && featureFlagUserPoolsPending.isEmpty()) {
             return;
         }
         if (executor == null) {
@@ -333,15 +348,18 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
     }
 
     private void apply() {
-        boolean tenantConfigs;
+        boolean allTenantConfigs;
+        List<TenantIdentifier> tenants;
         Map<AppIdentifier, Set<String>> appsNamed;
         Set<String> userPools;
         pendingLock.lock();
         try {
-            tenantConfigs = tenantConfigsPending;
+            allTenantConfigs = allTenantConfigsPending;
+            tenants = new ArrayList<>(tenantsPending);
             appsNamed = new HashMap<>(featureFlagAppsPending);
             userPools = new HashSet<>(featureFlagUserPoolsPending);
-            tenantConfigsPending = false;
+            allTenantConfigsPending = false;
+            tenantsPending.clear();
             featureFlagAppsPending.clear();
             featureFlagUserPoolsPending.clear();
         } finally {
@@ -352,11 +370,23 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
             if (shutDown) {
                 return;
             }
-            if (tenantConfigs) {
+            MultitenancyHelper multitenancy = MultitenancyHelper.getInstance(main);
+            if (allTenantConfigs) {
                 // the same reload the periodic SyncCoreConfigWithDb does; it also reloads the resources (feature
                 // flags included) of the tenants that changed
-                MultitenancyHelper.getInstance(main)
-                        .refreshTenantsInCoreBasedOnChangesInCoreConfigOrIfTenantListChanged(true);
+                multitenancy.refreshTenantsInCoreBasedOnChangesInCoreConfigOrIfTenantListChanged(true);
+            } else if (!tenants.isEmpty()) {
+                // the same reload the core that made the change does: only the named tenant (and, for an app or
+                // a connection URI domain, the tenants under it) is compared with the database instead of every
+                // tenant. A tenant that is not in the database or this core, or is unchanged, reloads nothing.
+                List<TenantIdentifier> tenantsThatChanged = new ArrayList<>();
+                for (TenantIdentifier tenant : tenants) {
+                    if (shutDown) {
+                        return;
+                    }
+                    tenantsThatChanged.addAll(multitenancy.refreshAfterKnownTenantChange(tenant));
+                }
+                multitenancy.incrementalReloadResources(tenantsThatChanged);
             }
             Set<AppIdentifier> apps = new HashSet<>();
             for (Map.Entry<AppIdentifier, Set<String>> named : appsNamed.entrySet()) {
