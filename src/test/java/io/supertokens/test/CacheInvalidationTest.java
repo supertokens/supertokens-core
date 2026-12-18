@@ -21,6 +21,7 @@ import io.supertokens.Main;
 import io.supertokens.ProcessState;
 import io.supertokens.ResourceDistributor;
 import io.supertokens.cacheInvalidation.CacheInvalidation;
+import io.supertokens.config.Config;
 import io.supertokens.cronjobs.CronTaskTest;
 import io.supertokens.emailpassword.EmailPassword;
 import io.supertokens.cronjobs.syncCoreConfigWithDb.SyncCoreConfigWithDb;
@@ -127,6 +128,13 @@ public class CacheInvalidationTest {
             }
         }
         return null;
+    }
+
+    private static TenantConfig tenantConfigWithTokenLifetime(TenantIdentifier tenantIdentifier, long lifetimeMs) {
+        JsonObject coreConfig = new JsonObject();
+        coreConfig.addProperty("email_verification_token_lifetime", lifetimeMs);
+        return new TenantConfig(tenantIdentifier, new EmailPasswordConfig(false), new ThirdPartyConfig(false, null),
+                new PasswordlessConfig(false), null, null, coreConfig);
     }
 
     private static TenantConfig tenantConfig(TenantIdentifier tenantIdentifier, boolean emailPasswordEnabled) {
@@ -303,6 +311,57 @@ public class CacheInvalidationTest {
             publish(a.getProcess(), "1|not-a-core|tc||ci-other|public");
             waitUntil("the other core has the named app's change",
                     () -> tenantIn(coreB, other).emailPasswordConfig.enabled);
+        } finally {
+            a.kill();
+            b.kill();
+            assertNotNull(a.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+            assertNotNull(b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+        }
+    }
+
+    @Test
+    public void tenantsNamedInOneBatchAreReloadedTogether() throws Exception {
+        TestingProcessManager.TestingProcess a = startCore(true);
+        TestingProcessManager.TestingProcess b = startCore(true);
+        try {
+            if (!usesPostgres(a)) {
+                return;
+            }
+            awaitListening(a);
+            awaitListening(b);
+            Main coreB = b.getProcess();
+            TenantIdentifier[] apps = new TenantIdentifier[3];
+            for (int i = 0; i < apps.length; i++) {
+                apps[i] = new TenantIdentifier(null, "ci-batch-" + i, null);
+                Multitenancy.addNewOrUpdateAppOrTenant(a.getProcess(), tenantConfig(apps[i], false), false);
+            }
+            TenantIdentifier unnamed = new TenantIdentifier(null, "ci-batch-unnamed", null);
+            Multitenancy.addNewOrUpdateAppOrTenant(a.getProcess(), tenantConfig(unnamed, false), false);
+            waitUntil("the other core has the apps", () -> tenantIn(coreB, apps[2]) != null
+                    && tenantIn(coreB, unnamed) != null);
+            Thread.sleep(1500);
+
+            // core config changes no message tells of (a tenant's config is reloaded only when its core config
+            // changes), then one batch of messages naming three of the four apps
+            for (TenantIdentifier app : apps) {
+                StorageLayer.getMultitenancyStorage(a.getProcess()).overwriteTenantConfig(
+                        tenantConfigWithTokenLifetime(app, 2000));
+            }
+            StorageLayer.getMultitenancyStorage(a.getProcess()).overwriteTenantConfig(
+                    tenantConfigWithTokenLifetime(unnamed, 2000));
+            ProcessState.getInstance(coreB).clear();
+            publish(a.getProcess(), "1|not-a-core|tc||ci-batch-0|public", "1|not-a-core|tc||ci-batch-1|public",
+                    "1|not-a-core|tc||ci-batch-2|public");
+            assertNotNull(b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.CACHE_INVALIDATION_APPLIED, 5000));
+
+            for (TenantIdentifier app : apps) {
+                assertEquals(app.getAppId(), 2000,
+                        Config.getConfig(app, coreB).getEmailVerificationTokenLifetime());
+            }
+            assertNotEquals(2000, Config.getConfig(unnamed, coreB).getEmailVerificationTokenLifetime());
+            // one comparison with the database and one reload for the whole batch, not one per named app
+            assertEquals(1, ProcessState.getInstance(coreB)
+                    .getEventsByName(ProcessState.PROCESS_STATE.TENANTS_CHANGED_DURING_REFRESH_FROM_DB).size());
         } finally {
             a.kill();
             b.kill();

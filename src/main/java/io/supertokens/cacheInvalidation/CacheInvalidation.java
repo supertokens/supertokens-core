@@ -376,16 +376,11 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
                 // flags included) of the tenants that changed
                 multitenancy.refreshTenantsInCoreBasedOnChangesInCoreConfigOrIfTenantListChanged(true);
             } else if (!tenants.isEmpty()) {
-                // the same reload the core that made the change does: only the named tenant (and, for an app or
-                // a connection URI domain, the tenants under it) is compared with the database instead of every
-                // tenant. A tenant that is not in the database or this core, or is unchanged, reloads nothing.
-                List<TenantIdentifier> tenantsThatChanged = new ArrayList<>();
-                for (TenantIdentifier tenant : tenants) {
-                    if (shutDown) {
-                        return;
-                    }
-                    tenantsThatChanged.addAll(multitenancy.refreshAfterKnownTenantChange(tenant));
-                }
+                // the same reload the core that made the change does: only the named tenants (and, for an app
+                // or a connection URI domain, the tenants under it) are compared with the database instead of
+                // every tenant, all against one read of it, with at most one reload for all of them. A tenant
+                // that is not in the database or this core, or is unchanged, reloads nothing.
+                List<TenantIdentifier> tenantsThatChanged = multitenancy.refreshAfterKnownTenantChanges(tenants);
                 multitenancy.incrementalReloadResources(tenantsThatChanged);
             }
             Set<AppIdentifier> apps = new HashSet<>();

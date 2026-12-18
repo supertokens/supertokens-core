@@ -210,6 +210,15 @@ public class MultitenancyHelper extends ResourceDistributor.SingletonResource {
      * configs haven't changed (preserving object identity for tests that check assertEquals).
      */
     public List<TenantIdentifier> refreshAfterKnownTenantChange(TenantIdentifier changedTenant) {
+        return refreshAfterKnownTenantChanges(List.of(changedTenant));
+    }
+
+    /**
+     * {@link #refreshAfterKnownTenantChange} for several changed tenants at once: the tenants are read from the
+     * database once, every changed tenant (and the tenants under it) is compared against that one snapshot, and the
+     * config and storage are reloaded at most once, however many of them changed.
+     */
+    public List<TenantIdentifier> refreshAfterKnownTenantChanges(Collection<TenantIdentifier> changedTenants) {
         try {
             return main.getResourceDistributor().withResourceDistributorLock(() -> {
                 try {
@@ -222,34 +231,36 @@ public class MultitenancyHelper extends ResourceDistributor.SingletonResource {
                         existingTenantIds.add(tc.tenantIdentifier);
                     }
 
-                    // Compute the affected set: the changed tenant + children that inherit from it
-                    List<TenantIdentifier> affectedTenants = new ArrayList<>();
-                    affectedTenants.add(changedTenant);
+                    // Compute the affected set: each changed tenant + children that inherit from it
+                    Set<TenantIdentifier> affectedTenantIds = new LinkedHashSet<>();
+                    for (TenantIdentifier changedTenant : changedTenants) {
+                        affectedTenantIds.add(changedTenant);
 
-                    // If the changed tenant is a parent (app or CUD level), child tenants
-                    // inherit its config and may also need reloading
-                    if (changedTenant.getTenantId().equals(TenantIdentifier.DEFAULT_TENANT_ID)) {
-                        for (TenantConfig tc : filteredTenantsFromDb) {
-                            TenantIdentifier ti = tc.tenantIdentifier;
-                            if (ti.equals(changedTenant)) continue;
+                        // If the changed tenant is a parent (app or CUD level), child tenants
+                        // inherit its config and may also need reloading
+                        if (changedTenant.getTenantId().equals(TenantIdentifier.DEFAULT_TENANT_ID)) {
+                            for (TenantConfig tc : filteredTenantsFromDb) {
+                                TenantIdentifier ti = tc.tenantIdentifier;
+                                if (ti.equals(changedTenant)) continue;
 
-                            boolean isChild;
-                            if (changedTenant.getAppId().equals(TenantIdentifier.DEFAULT_APP_ID)) {
-                                // CUD level parent: affects all tenants in this CUD
-                                isChild = ti.getConnectionUriDomain()
-                                        .equals(changedTenant.getConnectionUriDomain());
-                            } else {
-                                // App level parent: affects all tenants in this app
-                                isChild = ti.getConnectionUriDomain()
-                                        .equals(changedTenant.getConnectionUriDomain())
-                                        && ti.getAppId().equals(changedTenant.getAppId());
-                            }
-                            if (isChild) {
-                                affectedTenants.add(ti);
+                                boolean isChild;
+                                if (changedTenant.getAppId().equals(TenantIdentifier.DEFAULT_APP_ID)) {
+                                    // CUD level parent: affects all tenants in this CUD
+                                    isChild = ti.getConnectionUriDomain()
+                                            .equals(changedTenant.getConnectionUriDomain());
+                                } else {
+                                    // App level parent: affects all tenants in this app
+                                    isChild = ti.getConnectionUriDomain()
+                                            .equals(changedTenant.getConnectionUriDomain())
+                                            && ti.getAppId().equals(changedTenant.getAppId());
+                                }
+                                if (isChild) {
+                                    affectedTenantIds.add(ti);
+                                }
                             }
                         }
                     }
-                    Set<TenantIdentifier> affectedTenantIds = new HashSet<>(affectedTenants);
+                    List<TenantIdentifier> affectedTenants = new ArrayList<>(affectedTenantIds);
 
                     // Only the affected tenants take their config from the DB; every other tenant that is
                     // already loaded keeps its in-memory config, which is the one its resources were loaded
