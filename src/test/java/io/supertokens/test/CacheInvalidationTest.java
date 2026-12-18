@@ -51,6 +51,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -311,6 +313,58 @@ public class CacheInvalidationTest {
             publish(a.getProcess(), "1|not-a-core|tc||ci-other|public");
             waitUntil("the other core has the named app's change",
                     () -> tenantIn(coreB, other).emailPasswordConfig.enabled);
+        } finally {
+            a.kill();
+            b.kill();
+            assertNotNull(a.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+            assertNotNull(b.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+        }
+    }
+
+    @Test
+    public void aMessageThatArrivesWhileTheStoragesAreReloadedIsNotLost() throws Exception {
+        TestingProcessManager.TestingProcess a = startCore(true);
+        TestingProcessManager.TestingProcess b = startCore(true);
+        try {
+            if (!usesPostgres(a)) {
+                return;
+            }
+            awaitListening(a);
+            awaitListening(b);
+            Main coreB = b.getProcess();
+            TenantIdentifier app = new TenantIdentifier(null, "ci-during-reload", null);
+            Multitenancy.addNewOrUpdateAppOrTenant(a.getProcess(), tenantConfig(app, false), false);
+            waitUntil("the other core has the app", () -> tenantIn(coreB, app) != null);
+            Thread.sleep(1500);
+
+            // a change no message tells of yet
+            StorageLayer.getMultitenancyStorage(a.getProcess()).overwriteTenantConfig(tenantConfig(app, true));
+
+            // what a storage reload on the other core does under the resource distributor lock: its storages are
+            // cleared and then put back (the same objects, so the listener keeps its connection). The message
+            // naming the app arrives in between.
+            ResourceDistributor resources = coreB.getResourceDistributor();
+            resources.withResourceDistributorLock(() -> {
+                Map<ResourceDistributor.KeyClass, ResourceDistributor.SingletonResource> storages =
+                        new HashMap<>(resources.getAllResourcesWithResourceKey(StorageLayer.RESOURCE_KEY));
+                resources.clearAllResourcesWithResourceKey(StorageLayer.RESOURCE_KEY);
+                try {
+                    publish(a.getProcess(), "1|not-a-core|tc||ci-during-reload|public");
+                    Thread.sleep(1000);
+                } catch (Exception e) {
+                    throw new IllegalStateException(e);
+                } finally {
+                    for (Map.Entry<ResourceDistributor.KeyClass, ResourceDistributor.SingletonResource> storage :
+                            storages.entrySet()) {
+                        resources.setResource(storage.getKey().getTenantIdentifier(), StorageLayer.RESOURCE_KEY,
+                                storage.getValue());
+                    }
+                }
+                return null;
+            });
+
+            waitUntil("the other core has the change the message named",
+                    () -> tenantIn(coreB, app).emailPasswordConfig.enabled);
         } finally {
             a.kill();
             b.kill();

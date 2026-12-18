@@ -161,6 +161,9 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
             if (shutDown) {
                 return;
             }
+            // called with the storages loaded (at startup, and after a reload under the resource distributor
+            // lock), so the base storage is there to compare against
+            String baseUserPoolId = StorageLayer.getBaseStorage(main).getUserPoolId();
             Set<Storage> current = Collections.newSetFromMap(new IdentityHashMap<>());
             for (List<TenantIdentifier> tenants : StorageLayer.getTenantsWithUniqueUserPoolId(main)) {
                 try {
@@ -184,7 +187,7 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
                 String userPoolId = storage.getUserPoolId();
                 try {
                     subscriptions.put(storage, ((SQLStorage) storage).subscribeToCacheInvalidations(
-                            new Listener(userPoolId)));
+                            new Listener(userPoolId, userPoolId.equals(baseUserPoolId))));
                 } catch (StorageQueryException e) {
                     Logging.error(main, TenantIdentifier.BASE_TENANT,
                             "Could not subscribe to cache invalidation messages; this database's settings are "
@@ -245,9 +248,13 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
 
     private final class Listener implements CacheInvalidationListener {
         private final String userPoolId;
+        // decided when the subscription is made: the listener thread must not look storages up itself, since a
+        // reload on another thread can have them briefly missing, which would drop the message
+        private final boolean isBaseDatabase;
 
-        private Listener(String userPoolId) {
+        private Listener(String userPoolId, boolean isBaseDatabase) {
             this.userPoolId = userPoolId;
+            this.isBaseDatabase = isBaseDatabase;
         }
 
         @Override
@@ -278,7 +285,7 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
                 });
             } else if (TENANT_CONFIG.equals(parts[2])) {
                 // the tenant configs live in the base database only; a core never publishes this anywhere else
-                if (isBaseDatabase()) {
+                if (isBaseDatabase) {
                     TenantIdentifier tenant = parts.length >= 6
                             ? new TenantIdentifier(parts[3], parts[4], parts[5]) : null;
                     schedule(() -> {
@@ -292,18 +299,13 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
             }
         }
 
-        private boolean isBaseDatabase() {
-            return userPoolId.equals(StorageLayer.getBaseStorage(main).getUserPoolId());
-        }
-
         @Override
         public void onConnected() {
             // anything committed before we listened may have been missed: reload what this database holds
             ProcessState.getInstance(main).addState(ProcessState.PROCESS_STATE.CACHE_INVALIDATION_LISTENING, null);
-            boolean isBase = isBaseDatabase();
             schedule(() -> {
                 featureFlagUserPoolsPending.add(userPoolId);
-                if (isBase) {
+                if (isBaseDatabase) {
                     allTenantConfigsPending = true;
                 }
             });
@@ -383,6 +385,38 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
                 List<TenantIdentifier> tenantsThatChanged = multitenancy.refreshAfterKnownTenantChanges(tenants);
                 multitenancy.incrementalReloadResources(tenantsThatChanged);
             }
+            Set<AppIdentifier> apps = appsToReloadFeaturesOf(appsNamed, userPools);
+            for (AppIdentifier app : apps) {
+                if (shutDown) {
+                    return;
+                }
+                reloadFeatureFlag(app);
+            }
+            ProcessState.getInstance(main).addState(ProcessState.PROCESS_STATE.CACHE_INVALIDATION_APPLIED, null);
+        } catch (Exception e) {
+            Logging.error(main, TenantIdentifier.BASE_TENANT,
+                    "Applying cache invalidation messages failed; the periodic refresh will pick the changes up: "
+                            + e.getMessage(), false, e);
+        } finally {
+            pendingLock.lock();
+            try {
+                long finishedNanos = System.nanoTime();
+                nextApplyNotBeforeNanos = finishedNanos + Math.max(
+                        TimeUnit.MILLISECONDS.toNanos(MIN_APPLY_INTERVAL_MS), finishedNanos - startedNanos);
+                applyScheduled = false;
+                scheduleApplyIfPending();
+            } finally {
+                pendingLock.unlock();
+            }
+        }
+    }
+
+    // Looked up under the resource distributor lock: a storage reload on another thread clears and re-adds the
+    // storages under it, and an app looked up in between would be taken for one this core doesn't have.
+    private Set<AppIdentifier> appsToReloadFeaturesOf(Map<AppIdentifier, Set<String>> appsNamed,
+                                                      Set<String> userPools)
+            throws ResourceDistributor.FuncException {
+        return main.getResourceDistributor().withResourceDistributorLock(() -> {
             Set<AppIdentifier> apps = new HashSet<>();
             for (Map.Entry<AppIdentifier, Set<String>> named : appsNamed.entrySet()) {
                 // only where a core publishes it: on the database the app's enabled features are stored in
@@ -411,29 +445,8 @@ public class CacheInvalidation extends ResourceDistributor.SingletonResource {
                     }
                 }
             }
-            for (AppIdentifier app : apps) {
-                if (shutDown) {
-                    return;
-                }
-                reloadFeatureFlag(app);
-            }
-            ProcessState.getInstance(main).addState(ProcessState.PROCESS_STATE.CACHE_INVALIDATION_APPLIED, null);
-        } catch (Exception e) {
-            Logging.error(main, TenantIdentifier.BASE_TENANT,
-                    "Applying cache invalidation messages failed; the periodic refresh will pick the changes up: "
-                            + e.getMessage(), false, e);
-        } finally {
-            pendingLock.lock();
-            try {
-                long finishedNanos = System.nanoTime();
-                nextApplyNotBeforeNanos = finishedNanos + Math.max(
-                        TimeUnit.MILLISECONDS.toNanos(MIN_APPLY_INTERVAL_MS), finishedNanos - startedNanos);
-                applyScheduled = false;
-                scheduleApplyIfPending();
-            } finally {
-                pendingLock.unlock();
-            }
-        }
+            return apps;
+        });
     }
 
     private void reloadFeatureFlag(AppIdentifier app) {
