@@ -23,6 +23,7 @@ import io.supertokens.config.CoreConfig;
 import io.supertokens.emailpassword.EmailPassword;
 import io.supertokens.emailpassword.ParsedFirebaseSCryptResponse;
 import io.supertokens.emailpassword.PasswordHashing;
+import io.supertokens.emailpassword.PasswordHashingUtils;
 import io.supertokens.emailpassword.exceptions.WrongCredentialsException;
 import io.supertokens.inmemorydb.Start;
 import io.supertokens.pluginInterface.STORAGE_TYPE;
@@ -98,6 +99,18 @@ public class PasswordHashingTest {
 
         process.kill();
         assertNotNull(process.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
+    }
+
+    @Test
+    public void verifyFirebaseSCryptHashOfNonAsciiPassword() {
+        // generated with https://github.com/firebase/scrypt
+        String signerKey = "gRhC3eDeQOdyEn4bMd9c6kxguWVmcIVq/SKa0JDPFeM6TcEevkaW56sIWfx88OHbJKnCXdWscZx0l2WbCJ1wbg==";
+        String hash = "$" + ParsedFirebaseSCryptResponse.FIREBASE_SCRYPT_PREFIX
+                + "$7OlXOEUKWVsMcMPjp+Zm4IDssOOVhET+yPaybo6EP0zHvMsxvWCJOWUYSFK8dHZqZig8viTjARP4LEkpYqE0Sg=="
+                + "$/cj0jC1br5o4+w==$m=14$r=8$s=Bw==";
+
+        assertTrue(PasswordHashingUtils.verifyFirebaseSCryptPasswordHash("p\u00e4ssw\u00f6rd", hash, signerKey));
+        assertFalse(PasswordHashingUtils.verifyFirebaseSCryptPasswordHash("p?ssw?rd", hash, signerKey));
     }
 
     @Test
