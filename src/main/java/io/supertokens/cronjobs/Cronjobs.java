@@ -21,6 +21,8 @@ import io.supertokens.ResourceDistributor;
 import io.supertokens.config.Config;
 import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
 import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoundException;
+import io.supertokens.cronjobs.syncCoreConfigWithDb.SyncCoreConfigWithDb;
+import io.supertokens.readOnlyMode.ReadOnlyMode;
 import org.jetbrains.annotations.TestOnly;
 
 import java.util.ArrayList;
@@ -114,7 +116,21 @@ public class Cronjobs extends ResourceDistributor.SingletonResource {
         }
     }
 
+    // Whether a core in read-only mode runs the given job. It runs one job only, the one that reads apps, tenants
+    // and their settings from the database: every other job writes to the database. That one only reads, and
+    // without it such a core would answer for the apps and tenants it had at its start for as long as it runs: it
+    // gets none of the notifications the other cores send each other, because its database can be a replica, which
+    // does not pass them on.
+    static boolean runsInReadOnlyMode(CronTask task) {
+        return task instanceof SyncCoreConfigWithDb;
+    }
+
     public static void addCronjob(Main main, CronTask task) {
+        if (ReadOnlyMode.isEnabled(main) && !runsInReadOnlyMode(task)) {
+            // Decided here, where every job is registered, so that it holds for the ones registered outside Main.init
+            // as well (see runsInReadOnlyMode).
+            return;
+        }
         if (getInstance(main) == null) {
             init(main);
         }

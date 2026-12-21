@@ -114,8 +114,9 @@ public class JWKSAPITest2_21 {
         JsonArray keys = responseAfterWait.getAsJsonArray("keys");
         assertTrue(keys.size() >= oldKeys.size() + 1);
 
-        // The key list returned by jwt should contain the dynamic keys on keyList + the static key
-        assertEquals(keys.size(), keyList.size() + 1);
+        // The key list returned by jwt should contain the dynamic keys on keyList + the static key + the
+        // read-only mode key, which is published last
+        assertEquals(keys.size(), keyList.size() + 2);
 
 
         for (int i = 0; i < keyList.size(); ++i) {

@@ -26,6 +26,7 @@ import io.supertokens.output.Logging;
 import io.supertokens.pluginInterface.LOG_LEVEL;
 import io.supertokens.pluginInterface.STORAGE_TYPE;
 import io.supertokens.pluginInterface.Storage;
+import io.supertokens.pluginInterface.StorageInitMode;
 import io.supertokens.pluginInterface.authRecipe.AuthRecipeStorage;
 import io.supertokens.pluginInterface.authRecipe.exceptions.UnknownUserIdException;
 import io.supertokens.pluginInterface.exceptions.DbInitException;
@@ -41,6 +42,7 @@ import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoun
 import io.supertokens.pluginInterface.opentelemetry.WithinOtelSpan;
 import io.supertokens.pluginInterface.useridmapping.UserIdMapping;
 import io.supertokens.pluginInterface.useridmapping.UserIdMappingStorage;
+import io.supertokens.readOnlyMode.ReadOnlyMode;
 import io.supertokens.telemetry.TelemetryProvider;
 import io.supertokens.useridmapping.UserIdType;
 import jakarta.servlet.ServletException;
@@ -1186,7 +1188,7 @@ public class StorageLayer extends ResourceDistributor.SingletonResource {
     private static void initStorage(Main main, Storage storage, List<TenantIdentifier> tenants, String infoLogPath,
                                     String errorLogPath, TelemetryProvider telemetry) {
         try {
-            storage.initStorage(false, tenants);
+            storage.initStorage(false, tenants, ReadOnlyMode.storageInitMode(main));
             storage.initFileLogging(infoLogPath, errorLogPath, telemetry);
         } catch (DbInitException e) {
             Logging.error(main, TenantIdentifier.BASE_TENANT, e.getMessage(), false, e);

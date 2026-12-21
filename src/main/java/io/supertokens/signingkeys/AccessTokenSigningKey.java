@@ -21,6 +21,7 @@ import io.supertokens.ResourceDistributor;
 import io.supertokens.config.Config;
 import io.supertokens.config.CoreConfig;
 import io.supertokens.exceptions.QuitProgramException;
+import io.supertokens.exceptions.ReadOnlyModeException;
 import io.supertokens.output.Logging;
 import io.supertokens.pluginInterface.KeyValueInfo;
 import io.supertokens.pluginInterface.KeyValueInfoWithLastUpdated;
@@ -39,6 +40,7 @@ import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoun
 import io.supertokens.pluginInterface.session.SessionStorage;
 import io.supertokens.pluginInterface.session.noSqlStorage.SessionNoSQLStorage_1;
 import io.supertokens.pluginInterface.session.sqlStorage.SessionSQLStorage;
+import io.supertokens.readOnlyMode.ReadOnlyMode;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.utils.Utils;
 import org.jetbrains.annotations.TestOnly;
@@ -49,6 +51,9 @@ import io.supertokens.auditlog.UnauditedTransaction;
 
 public class AccessTokenSigningKey extends ResourceDistributor.SingletonResource {
     private static final String ACCESS_TOKEN_SIGNING_ALGO = "RS256";
+    // The validity given to a key that a read-only core keeps regardless of its age (see
+    // getOrCreateAndGetSigningKeys). Added to the key's creation time, so it must leave room for it.
+    private static final long DOES_NOT_EXPIRE = Long.MAX_VALUE / 2;
     // We keep the signing keys after generating a new one for accessTokenValidity multiplied by this value
     // JWTs are still checked for expiration after signature verification, this doesn't extend the lifetime of the
     // sessions.
@@ -80,7 +85,7 @@ public class AccessTokenSigningKey extends ResourceDistributor.SingletonResource
         try {
             this.ensureLegacyKeyTransferred();
             this.getOrCreateAndGetSigningKeys();
-        } catch (StorageQueryException | StorageTransactionLogicException e) {
+        } catch (StorageQueryException | StorageTransactionLogicException | ReadOnlyModeException e) {
             Logging.error(main, appIdentifier.getAsPublicTenantIdentifier(),
                     "Error while fetching access token signing key", false, e);
         }
@@ -135,6 +140,11 @@ public class AccessTokenSigningKey extends ResourceDistributor.SingletonResource
     public void ensureLegacyKeyTransferred()
             throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException {
         if (!this.legacyKeyTransferred) {
+            if (ReadOnlyMode.isEnabled(main)) {
+                // Moving the legacy key writes to the database. A read-only core leaves the keys as they are: it
+                // reads whichever tables the read-write cores have already moved the key into.
+                return;
+            }
             this.transferLegacyKeyToNewTable();
         }
     }
@@ -259,21 +269,26 @@ public class AccessTokenSigningKey extends ResourceDistributor.SingletonResource
 
                     // We have to generate a new key if we couldn't find one we can use for signing
                     boolean generateNewKey = true;
+                    // A read-only core creates no key. It has to keep signing and publishing whichever key the
+                    // database has, also when that key is older than the usual lifetime: nothing rotates the keys
+                    // while the primary database is down, and dropping one would make every token signed with it
+                    // fail to verify.
+                    boolean readOnly = ReadOnlyMode.isEnabled(main);
 
                     KeyValueInfo[] keysFromStorage = sqlStorage.getAccessTokenSigningKeys_Transaction(appIdentifier,
                             con);
 
                     for (KeyValueInfo key : keysFromStorage) {
-                        if (keysCreatedAfterCanVerify <= key.createdAtTime) {
+                        if (readOnly || keysCreatedAfterCanVerify <= key.createdAtTime) {
                             if (keysCreatedAfterCanSign <= key.createdAtTime) {
                                 generateNewKey = false;
                             }
-                            validKeysFromSQL.add(
-                                    new SigningKeys.KeyInfo("d-" + key.createdAtTime, key.value, key.createdAtTime,
-                                            signingKeyLifetime, ACCESS_TOKEN_SIGNING_ALGO));
+                            validKeysFromSQL.add(new SigningKeys.KeyInfo("d-" + key.createdAtTime, key.value,
+                                    key.createdAtTime, readOnly ? DOES_NOT_EXPIRE : signingKeyLifetime,
+                                    ACCESS_TOKEN_SIGNING_ALGO));
                         }
                     }
-                    if (generateNewKey) {
+                    if (generateNewKey && !readOnly) {
                         String signingKey;
                         try {
                             Utils.PubPriKey rsaKeys = Utils.generateNewPubPriKey();

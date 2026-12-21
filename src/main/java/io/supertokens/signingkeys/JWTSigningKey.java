@@ -19,6 +19,7 @@ package io.supertokens.signingkeys;
 import io.supertokens.Main;
 import io.supertokens.ResourceDistributor;
 import io.supertokens.exceptions.QuitProgramException;
+import io.supertokens.exceptions.ReadOnlyModeException;
 import io.supertokens.jwt.exceptions.UnsupportedJWTSigningAlgorithmException;
 import io.supertokens.output.Logging;
 import io.supertokens.pluginInterface.STORAGE_TYPE;
@@ -34,6 +35,7 @@ import io.supertokens.pluginInterface.jwt.sqlstorage.JWTRecipeSQLStorage;
 import io.supertokens.pluginInterface.multitenancy.AppIdentifier;
 import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
 import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoundException;
+import io.supertokens.readOnlyMode.ReadOnlyMode;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.utils.Utils;
 import org.jetbrains.annotations.TestOnly;
@@ -125,7 +127,7 @@ public class JWTSigningKey extends ResourceDistributor.SingletonResource {
             SupportedAlgorithms currentAlgorithm = SupportedAlgorithms.values()[i];
             try {
                 JWTSigningKey.getInstance(appIdentifier, main).getOrCreateAndGetKeyForAlgorithm(currentAlgorithm);
-            } catch (StorageQueryException | StorageTransactionLogicException e) {
+            } catch (StorageQueryException | StorageTransactionLogicException | ReadOnlyModeException e) {
                 // Do nothing, when a call to /recipe/jwt POST is made the core will attempt to create a new key
             }
         }
@@ -167,6 +169,12 @@ public class JWTSigningKey extends ResourceDistributor.SingletonResource {
         }
 
         if (res.size() == 0) {
+            if (ReadOnlyMode.isEnabled(main)) {
+                // This core may not create a key. A read-write core creates them when they are first needed, so
+                // a database can have none yet: then there is none to list. (getLatestSigningKey, for when one is
+                // needed to sign, says so.)
+                return res;
+            }
             generateKeysForSupportedAlgos(main);
             return getAllSigningKeys();
         }
@@ -215,6 +223,14 @@ public class JWTSigningKey extends ResourceDistributor.SingletonResource {
                             keyInfo = currentKey;
                             break;
                         }
+                    }
+
+                    if (keyInfo == null && ReadOnlyMode.isEnabled(main)) {
+                        // This core may not create a key. A read-write core has to, and until then there is none:
+                        // asked to retry (see getAllSigningKeys).
+                        throw new ReadOnlyModeException("Read-only mode: the database has no JWT signing key for " +
+                                "this app and this algorithm. A read-write core creates it.",
+                                ReadOnlyMode.RETRY_AFTER_NOT_READ_YET_SECONDS);
                     }
 
                     // If no key was found create a new one

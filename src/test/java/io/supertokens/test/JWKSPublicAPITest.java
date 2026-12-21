@@ -67,7 +67,7 @@ public class JWKSPublicAPITest {
 
         assertTrue(response.has("keys"));
         JsonArray keys = response.get("keys").getAsJsonArray();
-        assertEquals(keys.size(), 2);
+        assertEquals(keys.size(), 3); // 1 dynamic + 1 static + 1 read-only mode key
 
         process.kill();
         assertNotNull(process.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
@@ -92,7 +92,7 @@ public class JWKSPublicAPITest {
 
         assertTrue(response.has("keys"));
         JsonArray keys = response.get("keys").getAsJsonArray();
-        assertEquals(keys.size(), 2);
+        assertEquals(keys.size(), 3); // 1 dynamic + 1 static + 1 read-only mode key
 
         long maxAge = getMaxAgeValue(responseHeaders.get("Cache-Control"));
         assertTrue(maxAge >= 3538 && maxAge <= 3540);
@@ -107,7 +107,7 @@ public class JWKSPublicAPITest {
 
         assertTrue(response.has("keys"));
         keys = response.get("keys").getAsJsonArray();
-        assertEquals(keys.size(), 2);
+        assertEquals(keys.size(), 3); // 1 dynamic + 1 static + 1 read-only mode key
 
         long newMaxAge = getMaxAgeValue(responseHeaders.get("Cache-Control"));
         assertTrue(maxAge - newMaxAge >= 2 && maxAge - newMaxAge <= 3);

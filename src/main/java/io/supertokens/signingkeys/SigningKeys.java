@@ -27,10 +27,12 @@ import io.supertokens.output.Logging;
 import io.supertokens.pluginInterface.exceptions.StorageQueryException;
 import io.supertokens.pluginInterface.exceptions.StorageTransactionLogicException;
 import io.supertokens.pluginInterface.jwt.JWTAsymmetricSigningKeyInfo;
+import io.supertokens.exceptions.ReadOnlyModeException;
 import io.supertokens.pluginInterface.jwt.JWTSigningKeyInfo;
 import io.supertokens.pluginInterface.multitenancy.AppIdentifier;
 import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
 import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoundException;
+import io.supertokens.readOnlyMode.ReadOnlyMode;
 import io.supertokens.utils.Utils;
 import org.jetbrains.annotations.TestOnly;
 
@@ -59,6 +61,14 @@ public class SigningKeys extends ResourceDistributor.SingletonResource {
     // refresh RESULT and block on refreshLock for the one in-flight refresh instead of each redoing it.
     private volatile List<KeyInfo> dynamicKeys;
     private volatile List<JWTSigningKeyInfo> staticKeys;
+    // In read-only mode no key is ever created, so the "time for a new key" state in getDynamicKeys does not end by
+    // itself. The keys are then re-read from the database at most this often, which is how a read-only core picks
+    // up a key that a read-write core created in the meantime.
+    private static final long READ_ONLY_MODE_KEY_REFRESH_MILLIS = 60 * 1000;
+    // How long a verifier is told to cache the JWKS of a core in read-only mode at the least, when the latest key
+    // is older than the interval after which a read-write core would have created the next one.
+    private static final long READ_ONLY_MODE_MIN_CACHE_SECONDS = 600;
+    private volatile long lastReadOnlyModeRefreshAt;
     private final java.util.concurrent.locks.ReentrantLock refreshLock =
             new java.util.concurrent.locks.ReentrantLock();
 
@@ -121,9 +131,24 @@ public class SigningKeys extends ResourceDistributor.SingletonResource {
             UnsupportedJWTSigningAlgorithmException {
 
         return Stream.concat(
-                getDynamicKeys().stream().map(Utils::getJWTSigningKeyInfoFromKeyInfo),
-                getStaticKeys().stream()
+                Stream.concat(
+                        getDynamicKeys().stream().map(Utils::getJWTSigningKeyInfoFromKeyInfo),
+                        getStaticKeys().stream()
+                ),
+                readOnlyModeKey(true)
         ).collect(Collectors.toList());
+    }
+
+    // The key of read-only mode, published after the others (see ReadOnlyModeSigningKey). An empty stream when the
+    // database has none. getAllKeys asks the resource, which reads the database for the key only at the first ask
+    // (creating it on a core that is not in read-only mode): only a caller that holds no connection does that.
+    // getAllKeysWithoutRefresh looks in memory only, and without creating the resource of an app that has none.
+    private Stream<JWTSigningKeyInfo> readOnlyModeKey(boolean askTheResource)
+            throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException {
+        JWTSigningKeyInfo info = askTheResource
+                ? ReadOnlyModeSigningKey.getInstance(appIdentifier, main).get()
+                : ReadOnlyModeSigningKey.getCached(appIdentifier, main);
+        return info == null ? Stream.empty() : Stream.of(info);
     }
 
     // Cache-only variant of getAllKeys for verifying a token inside a storage transaction: never triggers the
@@ -143,8 +168,11 @@ public class SigningKeys extends ResourceDistributor.SingletonResource {
             dynamic = getDynamicKeys();
         }
         return Stream.concat(
-                dynamic.stream().map(Utils::getJWTSigningKeyInfoFromKeyInfo),
-                getStaticKeys().stream()
+                Stream.concat(
+                        dynamic.stream().map(Utils::getJWTSigningKeyInfoFromKeyInfo),
+                        getStaticKeys().stream()
+                ),
+                readOnlyModeKey(false)
         ).collect(Collectors.toList());
     }
 
@@ -152,6 +180,7 @@ public class SigningKeys extends ResourceDistributor.SingletonResource {
             throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException,
             UnsupportedJWTSigningAlgorithmException {
         CoreConfig config = Config.getConfig(this.appIdentifier.getAsPublicTenantIdentifier(), main);
+        boolean readOnly = ReadOnlyMode.isEnabled(main);
 
         if (this.dynamicKeys == null) {
             // cold start: nothing to serve stale, so wait for the (single) in-flight refresh
@@ -164,6 +193,20 @@ public class SigningKeys extends ResourceDistributor.SingletonResource {
 
         // if we don't have any available keys
         if (res.size() == 0) {
+            if (readOnly) {
+                // The keys a read-only core keeps do not expire (see AccessTokenSigningKey), so the database had
+                // no key for this app when this core last read. It can be one a read-write core created while this
+                // core runs, which its database, a replica, had not received then: so it is read again now and
+                // then (at most every READ_ONLY_MODE_KEY_REFRESH_MILLIS, as below), and the caller is asked to
+                // retry until there is one. This core may not create one: a read-write core has to.
+                if (System.currentTimeMillis() - this.lastReadOnlyModeRefreshAt >= READ_ONLY_MODE_KEY_REFRESH_MILLIS
+                        && tryUpdateKeyCacheIfNotChanged(Collections.emptyList())) {
+                    return getDynamicKeys();
+                }
+                throw new ReadOnlyModeException("Read-only mode: the database has no access token signing key for " +
+                        "this app. A read-write core creates it.",
+                        ReadOnlyMode.RETRY_AFTER_NOT_READ_YET_SECONDS);
+            }
             // nothing valid to serve, so wait for the refresh result
             updateKeyCacheIfNotChanged(
                     res.stream().map(Utils::getJWTSigningKeyInfoFromKeyInfo).collect(Collectors.toList()));
@@ -175,8 +218,16 @@ public class SigningKeys extends ResourceDistributor.SingletonResource {
                 AccessTokenSigningKey.getInstance(appIdentifier, main).getDynamicSigningKeyOverlapMS() >
                 res.get(0).createdAtTime + config.getAccessTokenDynamicSigningKeyUpdateIntervalInMillis()
         ) {
-            if (tryUpdateKeyCacheIfNotChanged(
-                    res.stream().map(Utils::getJWTSigningKeyInfoFromKeyInfo).collect(Collectors.toList()))) {
+            List<JWTSigningKeyInfo> knownKeys =
+                    res.stream().map(Utils::getJWTSigningKeyInfoFromKeyInfo).collect(Collectors.toList());
+            if (readOnly) {
+                // This core does not create the new key; a read-write core does, and until then this state stays.
+                // Look for that key now and then, instead of going to the database on every call.
+                if (System.currentTimeMillis() - this.lastReadOnlyModeRefreshAt >= READ_ONLY_MODE_KEY_REFRESH_MILLIS
+                        && tryUpdateKeyCacheIfNotChanged(knownKeys)) {
+                    return getDynamicKeys();
+                }
+            } else if (tryUpdateKeyCacheIfNotChanged(knownKeys)) {
                 return getDynamicKeys();
             }
             // another thread is already refreshing; the current key stays usable throughout the overlap
@@ -290,6 +341,13 @@ public class SigningKeys extends ResourceDistributor.SingletonResource {
                         + config.getAccessTokenDynamicSigningKeyUpdateIntervalInMillis()
                         - AccessTokenSigningKey.getInstance(appIdentifier, main).getDynamicSigningKeyOverlapMS()
                         - System.currentTimeMillis()) / 1000;
+        if (ReadOnlyMode.isEnabled(main)) {
+            // No new key is created while this core is in read-only mode (see getDynamicKeys), so the time since
+            // the latest key says nothing about a next one: a read-write core creates it when it runs on this
+            // database again. Until then, verifiers are asked to look again every so often, and not every second.
+            // (JWKSPublicAPI says when the answer may not be cached even that long.)
+            return Math.max(timeLeftForNewKeyCreation, READ_ONLY_MODE_MIN_CACHE_SECONDS);
+        }
         return Math.max(timeLeftForNewKeyCreation, 1); // minimum 1 second of cache
     }
 
@@ -341,6 +399,9 @@ public class SigningKeys extends ResourceDistributor.SingletonResource {
     private void updateKeyCacheIfNotChangedLocked(List<JWTSigningKeyInfo> oldKeyInfo)
             throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException,
             UnsupportedJWTSigningAlgorithmException {
+        // Taken as the time of this refresh whether or not the caches are read below: getDynamicKeys in read-only
+        // mode calls again right after a refresh, and has to stop there.
+        this.lastReadOnlyModeRefreshAt = System.currentTimeMillis();
         // a static legacy key moves into the JWT signing keys read below, so move it before reading either kind
         AccessTokenSigningKey.getInstance(appIdentifier, main).ensureLegacyKeyTransferred();
         if (this.dynamicKeys == null ||

@@ -58,6 +58,14 @@ public class RefreshSessionAPI extends WebserverAPI {
     }
 
     @Override
+    protected boolean isAvailableInReadOnlyMode() {
+        // Session refresh keeps working on a read-only core, in a degraded form: the refresh token is checked
+        // against the database and a new access token is minted, but nothing is written, so the refresh token is
+        // not rotated. See Session.refreshSessionReadOnly.
+        return true;
+    }
+
+    @Override
     protected void doPost(HttpServletRequest req, HttpServletResponse resp) throws IOException, ServletException {
         SemVer version = super.getVersionFromRequest(req);
 
@@ -86,6 +94,10 @@ public class RefreshSessionAPI extends WebserverAPI {
         }
 
         try {
+            // Before the app is resolved, and not as an argument of the call below: the two have to come from the
+            // same state of the apps and tenants, which another thread can reload in between (see
+            // getHostTheCoreDoesNotKnow).
+            String hostTheCoreDoesNotKnow = getHostTheCoreDoesNotKnow(req);
             AppIdentifier appIdentifier = this.getAppIdentifier(req);
             AccessToken.VERSION accessTokenVersion = AccessToken.getAccessTokenVersionForCDI(version);
 
@@ -109,7 +121,7 @@ public class RefreshSessionAPI extends WebserverAPI {
                         recordedTokenRefresh[0] = !throttleEnabled
                                 || !ActiveUsers.wasRecentlyActive(appIdentifier, sessionUserId);
                         return recordedTokenRefresh[0];
-                    });
+                    }, hostTheCoreDoesNotKnow);
 
             if (throttleEnabled && recordedTokenRefresh[0]) {
                 // Mark by the session's user_id so the next refresh can short-circuit the mapping lookup, not

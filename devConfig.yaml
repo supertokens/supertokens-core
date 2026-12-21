@@ -90,6 +90,17 @@ core_config_version: 0
 # time (44 at the default). Size it against your database's connection limit. Must be >= 1.
 # cron_storage_parallelism:
 
+# (OPTIONAL | Default: false) boolean value. If true, this core runs in read-only mode and never writes to its
+# database, so it can be pointed at a read replica. It serves only session refresh, without rotating the refresh
+# token, and the JWKS endpoint, plus /apiversion, /hello, /livez and /global-request-stats; every other API answers
+# 503. The database schema must already exist. Use it for a separate instance that keeps sessions going while the
+# primary database cannot take writes.
+# read_only_mode:
+
+# (OPTIONAL | Default: 1800) int value. Upper limit (seconds) for how long an access token minted in read-only mode
+# is valid for. A session's own access_token_validity still applies when it is shorter. Must be >= 1.
+# read_only_mode_access_token_validity_seconds:
+
 
 
 # (DIFFERENT_ACROSS_TENANTS | OPTIONAL | Default: 3600000) long value. Time in milliseconds for how long a password

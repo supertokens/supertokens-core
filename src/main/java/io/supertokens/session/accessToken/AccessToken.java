@@ -275,8 +275,33 @@ public class AccessToken {
             throws StorageQueryException, StorageTransactionLogicException, InvalidKeyException,
             NoSuchAlgorithmException, TenantOrAppNotFoundException, InvalidKeySpecException, SignatureException,
             AccessTokenPayloadError, UnsupportedJWTSigningAlgorithmException {
+        return createNewAccessToken(tenantIdentifier, main, sessionHandle, recipeUserId, primaryUserId,
+                refreshTokenHash1, parentRefreshTokenHash1, userData, antiCsrfToken, expiryTime, version,
+                useStaticKey, applyValidityJitter, accessTokenValidityOverride, null, false);
+    }
 
-        Utils.PubPriKey signingKey;
+    // signingKey: when not null, the token is signed with this key instead of the session's dynamic or static one.
+    // Only read-only mode passes one (its own key, see ReadOnlyModeSigningKey); every other mint passes null. It
+    // applies to the JWT token formats only (CDI >= 2.21): the two oldest formats keep their usual key.
+    //
+    // mintedInReadOnlyMode: whether the token carries the degraded claim (see AccessTokenInfo.DEGRADED_CLAIM). Only
+    // read-only mode passes true.
+    public static TokenInfo createNewAccessToken(TenantIdentifier tenantIdentifier, @Nonnull Main main,
+                                                 @Nonnull String sessionHandle,
+                                                 @Nonnull String recipeUserId, @Nonnull String primaryUserId,
+                                                 @Nonnull String refreshTokenHash1,
+                                                 @Nullable String parentRefreshTokenHash1,
+                                                 @Nonnull JsonObject userData, @Nullable String antiCsrfToken,
+                                                 @Nullable Long expiryTime, VERSION version, boolean useStaticKey,
+                                                 boolean applyValidityJitter,
+                                                 @Nullable Long accessTokenValidityOverride,
+                                                 @Nullable JWTSigningKeyInfo signingKey,
+                                                 boolean mintedInReadOnlyMode)
+            throws StorageQueryException, StorageTransactionLogicException, InvalidKeyException,
+            NoSuchAlgorithmException, TenantOrAppNotFoundException, InvalidKeySpecException, SignatureException,
+            AccessTokenPayloadError, UnsupportedJWTSigningAlgorithmException {
+
+        Utils.PubPriKey legacySigningKey;
 
         long now = System.currentTimeMillis();
         long expires;
@@ -296,10 +321,13 @@ public class AccessToken {
         }
         AccessTokenInfo accessToken = new AccessTokenInfo(sessionHandle, recipeUserId, primaryUserId, refreshTokenHash1,
                 expires,
-                parentRefreshTokenHash1, userData, antiCsrfToken, now, version, tenantIdentifier);
+                parentRefreshTokenHash1, userData, antiCsrfToken, now, version, tenantIdentifier,
+                mintedInReadOnlyMode);
 
         JWTSigningKeyInfo keyToUse;
-        if (useStaticKey) {
+        if (signingKey != null && version != VERSION.V1 && version != VERSION.V2) {
+            keyToUse = signingKey;
+        } else if (useStaticKey) {
             keyToUse = SigningKeys.getInstance(tenantIdentifier.toAppIdentifier(), main)
                     .getStaticKeyForAlgorithm(JWTSigningKey.SupportedAlgorithms.RS256);
         } else {
@@ -317,8 +345,8 @@ public class AccessToken {
             token = JWTSigningFunctions.createJWTToken(JWTSigningKey.SupportedAlgorithms.RS256, headers,
                     accessToken.toJSON(), null, expires, now, keyToUse);
         } else {
-            signingKey = new Utils.PubPriKey(keyToUse.keyString);
-            token = JWT.createAndSignLegacyAccessToken(accessToken.toJSON(), signingKey.privateKey, version);
+            legacySigningKey = new Utils.PubPriKey(keyToUse.keyString);
+            token = JWT.createAndSignLegacyAccessToken(accessToken.toJSON(), legacySigningKey.privateKey, version);
         }
 
         return new TokenInfo(token, accessToken.expiryTime, accessToken.timeCreated);
@@ -455,11 +483,32 @@ public class AccessToken {
         @Nonnull
         public TenantIdentifier tenantIdentifier;
 
+        // Name of the claim that marks an access token minted by a core in read-only mode (see
+        // Session.refreshSessionReadOnly), with the value {"v": <DEGRADED_CLAIM_VERSION>}. It is never part of the
+        // session payload an application gives, so that a verifier can rely on it: one that contains it is not
+        // stored with it (see withoutDegradedClaim). The name is this core's own, so that it is not one an
+        // application had before by chance.
+        public static final String DEGRADED_CLAIM = "stDegraded";
+        private static final int DEGRADED_CLAIM_VERSION = 1;
+
+        // null for every access token but the ones minted in read-only mode.
+        @Nullable
+        private final JsonObject degraded;
+
         AccessTokenInfo(@Nonnull String sessionHandle, @Nonnull String recipeUserId, @Nonnull String primaryUserId,
                         @Nonnull String refreshTokenHash1,
                         long expiryTime, @Nullable String parentRefreshTokenHash1, @Nonnull JsonObject userData,
                         @Nullable String antiCsrfToken, long timeCreated, @Nonnull VERSION version,
                         TenantIdentifier tenantIdentifier) {
+            this(sessionHandle, recipeUserId, primaryUserId, refreshTokenHash1, expiryTime, parentRefreshTokenHash1,
+                    userData, antiCsrfToken, timeCreated, version, tenantIdentifier, false);
+        }
+
+        AccessTokenInfo(@Nonnull String sessionHandle, @Nonnull String recipeUserId, @Nonnull String primaryUserId,
+                        @Nonnull String refreshTokenHash1,
+                        long expiryTime, @Nullable String parentRefreshTokenHash1, @Nonnull JsonObject userData,
+                        @Nullable String antiCsrfToken, long timeCreated, @Nonnull VERSION version,
+                        TenantIdentifier tenantIdentifier, boolean mintedInReadOnlyMode) {
             this.sessionHandle = sessionHandle;
             this.recipeUserId = recipeUserId;
             this.primaryUserId = primaryUserId;
@@ -481,6 +530,28 @@ public class AccessToken {
             }
             this.version = version;
             this.tenantIdentifier = tenantIdentifier;
+            this.degraded = mintedInReadOnlyMode ? degradedClaim() : null;
+        }
+
+        // Whether a core in read-only mode minted this access token (see DEGRADED_CLAIM).
+        public boolean isDegraded() {
+            return this.degraded != null;
+        }
+
+        // The claim says which shape of it this is, so that it can gain a field without a verifier mistaking one.
+        private static JsonObject degradedClaim() {
+            JsonObject degraded = new JsonObject();
+            degraded.addProperty("v", DEGRADED_CLAIM_VERSION);
+            return degraded;
+        }
+
+        // Takes the degraded claim out of a session payload an application gave, if it has one. An SDK that merges
+        // the payload of the access token it holds into a new one (to update the session payload, or to regenerate
+        // the token) sends every claim of that token back, this one included: it does not know it. The claim is
+        // dropped instead of refused, so that such a request goes through after read-only mode; a token minted by
+        // a core that is not in read-only mode does not carry it anyway.
+        public static void withoutDegradedClaim(JsonObject sessionPayload) {
+            sessionPayload.remove(DEGRADED_CLAIM);
         }
 
         static AccessTokenInfo fromJSON(AppIdentifier appIdentifier, JsonObject payload, VERSION version)
@@ -495,6 +566,10 @@ public class AccessToken {
                 String[] protectedPropNames = getRequiredAndProtectedProps(version);
 
                 for (Map.Entry<String, JsonElement> element : payload.entrySet()) {
+                    if (DEGRADED_CLAIM.equals(element.getKey())) {
+                        // This core's own mark (see DEGRADED_CLAIM), and not part of the session payload.
+                        continue;
+                    }
                     if (Arrays.stream(protectedPropNames).noneMatch(element.getKey()::equals)) {
                         userData.add(element.getKey(), element.getValue());
                     }
@@ -530,7 +605,10 @@ public class AccessToken {
                         userData,
                         antiCsrfToken == null || antiCsrfToken.isJsonNull() ? null : antiCsrfToken.getAsString(),
                         payload.get("iat").getAsLong() * 1000,
-                        version, tenantIdentifier
+                        version, tenantIdentifier,
+                        // A core older than this one takes an unknown claim for part of the session payload, which
+                        // makes it see the payload as changed and ask for one refresh more: harmless.
+                        payload.has(DEGRADED_CLAIM)
                 );
             } else {
                 checkRequiredPropsExist(payload, version);
@@ -546,7 +624,8 @@ public class AccessToken {
                         antiCsrfToken == null || antiCsrfToken.isJsonNull() ? null : antiCsrfToken.getAsString(),
                         payload.get("timeCreated").getAsLong(),
                         version,
-                        appIdentifier.getAsPublicTenantIdentifier()
+                        appIdentifier.getAsPublicTenantIdentifier(),
+                        payload.has(DEGRADED_CLAIM)
                 );
             }
 
@@ -584,6 +663,12 @@ public class AccessToken {
                 // in v3 onwards, we always add these even if they are null
                 res.addProperty("parentRefreshTokenHash1", this.parentRefreshTokenHash1);
                 res.addProperty("antiCsrfToken", this.antiCsrfToken);
+            }
+
+            if (this.degraded != null) {
+                // Next to the session payload in every format, and not inside it: the payload is the application's
+                // and stays exactly as it was stored.
+                res.add(DEGRADED_CLAIM, this.degraded);
             }
 
             if (this.version != VERSION.V1 && this.version != VERSION.V2) {

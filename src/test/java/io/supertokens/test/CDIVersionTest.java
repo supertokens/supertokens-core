@@ -323,7 +323,7 @@ public class CDIVersionTest {
 
                 assertTrue(response.has("keys"));
                 JsonArray keys = response.get("keys").getAsJsonArray();
-                assertEquals(keys.size(), 2);
+                assertEquals(keys.size(), 3); // 1 dynamic + 1 static + 1 read-only mode key
             }
 
             {
@@ -333,7 +333,7 @@ public class CDIVersionTest {
                         "jwt");
 
                 JsonArray oldKeys = oldResponse.getAsJsonArray("keys");
-                assertEquals(oldKeys.size(), 2); // 1 static + 1 dynamic key
+                assertEquals(oldKeys.size(), 3); // 1 static + 1 dynamic + 1 read-only mode key
             }
 
             process.kill();
@@ -358,7 +358,7 @@ public class CDIVersionTest {
 
                 assertTrue(response.has("keys"));
                 JsonArray keys = response.get("keys").getAsJsonArray();
-                assertEquals(keys.size(), 2);
+                assertEquals(keys.size(), 3); // 1 dynamic + 1 static + 1 read-only mode key
             }
 
             {
@@ -367,7 +367,7 @@ public class CDIVersionTest {
                         "jwt");
 
                 JsonArray oldKeys = oldResponse.getAsJsonArray("keys");
-                assertEquals(oldKeys.size(), 2); // 1 static + 1 dynamic key
+                assertEquals(oldKeys.size(), 3); // 1 static + 1 dynamic + 1 read-only mode key
             }
 
             process.kill();

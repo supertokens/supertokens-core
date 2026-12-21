@@ -19,6 +19,7 @@ package io.supertokens.session.refreshToken;
 import io.supertokens.Main;
 import io.supertokens.ResourceDistributor;
 import io.supertokens.exceptions.QuitProgramException;
+import io.supertokens.exceptions.ReadOnlyModeException;
 import io.supertokens.output.Logging;
 import io.supertokens.pluginInterface.KeyValueInfo;
 import io.supertokens.pluginInterface.KeyValueInfoWithLastUpdated;
@@ -31,6 +32,7 @@ import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoun
 import io.supertokens.pluginInterface.session.SessionStorage;
 import io.supertokens.pluginInterface.session.noSqlStorage.SessionNoSQLStorage_1;
 import io.supertokens.pluginInterface.session.sqlStorage.SessionSQLStorage;
+import io.supertokens.readOnlyMode.ReadOnlyMode;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.utils.Utils;
 import org.jetbrains.annotations.TestOnly;
@@ -59,7 +61,7 @@ public class RefreshTokenKey extends ResourceDistributor.SingletonResource {
         }
         try {
             this.getKey();
-        } catch (StorageQueryException | StorageTransactionLogicException e) {
+        } catch (StorageQueryException | StorageTransactionLogicException | ReadOnlyModeException e) {
             Logging.error(main, appIdentifier.getAsPublicTenantIdentifier(), "Error while fetching refresh token key",
                     false, e);
         }
@@ -134,6 +136,15 @@ public class RefreshTokenKey extends ResourceDistributor.SingletonResource {
                     }
 
                     if (key == null) {
+                        if (ReadOnlyMode.isEnabled(main)) {
+                            // This core may not create the key. A read-write core has to, and until then there is
+                            // none: asked to retry, as everything else this core cannot find and a lagging replica
+                            // may just not have received yet.
+                            throw new ReadOnlyModeException(
+                                    "Read-only mode: the database has no refresh token signing key for this app. A " +
+                                            "read-write core creates it.",
+                                    ReadOnlyMode.RETRY_AFTER_NOT_READ_YET_SECONDS);
+                        }
                         try {
                             key = Utils.generateNewSigningKey();
                         } catch (NoSuchAlgorithmException | InvalidKeySpecException e) {

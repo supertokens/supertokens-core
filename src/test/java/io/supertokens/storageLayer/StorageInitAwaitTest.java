@@ -351,13 +351,13 @@ public class StorageInitAwaitTest {
             Thread.sleep(3000);
             baseInitsFinished.incrementAndGet();
             return null;
-        }).when(base).initStorage(anyBoolean(), any());
+        }).when(base).initStorage(anyBoolean(), any(), any());
         CountDownLatch release = new CountDownLatch(1);
         Storage stuck = mock(Storage.class);
         doAnswer(invocation -> {
             release.await();
             return null;
-        }).when(stuck).initStorage(anyBoolean(), any());
+        }).when(stuck).initStorage(anyBoolean(), any(), any());
 
         Map<Storage, Set<TenantIdentifier>> storagesToInit = new HashMap<>();
         Set<TenantIdentifier> baseTenants = new HashSet<>();
@@ -400,7 +400,7 @@ public class StorageInitAwaitTest {
                 Thread.sleep(1500);
                 finished.incrementAndGet();
                 return null;
-            }).when(storage).initStorage(anyBoolean(), any());
+            }).when(storage).initStorage(anyBoolean(), any(), any());
             storagesToInit.put(storage, new HashSet<>(tenants("t" + i)));
         }
 
@@ -431,7 +431,7 @@ public class StorageInitAwaitTest {
                 started.incrementAndGet();
                 release.await();
                 return null;
-            }).when(storage).initStorage(anyBoolean(), any());
+            }).when(storage).initStorage(anyBoolean(), any(), any());
             storagesToInit.put(storage, new HashSet<>(tenants("t" + i)));
         }
 
@@ -495,7 +495,7 @@ public class StorageInitAwaitTest {
         doAnswer(invocation -> {
             release.await();
             return null;
-        }).when(stuck).initStorage(anyBoolean(), any());
+        }).when(stuck).initStorage(anyBoolean(), any(), any());
         Map<Storage, Set<TenantIdentifier>> storagesToInit = new HashMap<>();
         storagesToInit.put(stuck, new HashSet<>(tenants("stuck")));
 
@@ -549,7 +549,7 @@ public class StorageInitAwaitTest {
                 started.incrementAndGet();
                 release.await();
                 return null;
-            }).when(storage).initStorage(anyBoolean(), any());
+            }).when(storage).initStorage(anyBoolean(), any(), any());
             storagesToInit.put(storage, new HashSet<>(tenants("t" + i)));
         }
 
@@ -602,7 +602,7 @@ public class StorageInitAwaitTest {
             started.countDown();
             release.await();
             return null;
-        }).when(slow).initStorage(anyBoolean(), any());
+        }).when(slow).initStorage(anyBoolean(), any(), any());
         Map<Storage, Set<TenantIdentifier>> storagesToInit = new HashMap<>();
         storagesToInit.put(slow, new HashSet<>(tenants("slow")));
 
@@ -653,7 +653,7 @@ public class StorageInitAwaitTest {
         doAnswer(invocation -> {
             release.await();
             return null;
-        }).when(stuck).initStorage(anyBoolean(), any());
+        }).when(stuck).initStorage(anyBoolean(), any(), any());
         Map<Storage, Set<TenantIdentifier>> storagesToInit = new HashMap<>();
         storagesToInit.put(ready, new HashSet<>(tenants("ready")));
         storagesToInit.put(stuck, new HashSet<>(tenants("stuck")));

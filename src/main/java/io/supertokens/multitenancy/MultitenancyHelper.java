@@ -23,6 +23,7 @@ import io.supertokens.ResourceDistributor;
 import io.supertokens.cacheInvalidation.CacheInvalidation;
 import io.supertokens.config.Config;
 import io.supertokens.cronjobs.Cronjobs;
+import io.supertokens.exceptions.QuitProgramException;
 import io.supertokens.featureflag.FeatureFlag;
 import io.supertokens.featureflag.exceptions.FeatureNotEnabledException;
 import io.supertokens.jwt.exceptions.UnsupportedJWTSigningAlgorithmException;
@@ -34,11 +35,13 @@ import io.supertokens.pluginInterface.exceptions.InvalidConfigException;
 import io.supertokens.pluginInterface.exceptions.StorageQueryException;
 import io.supertokens.pluginInterface.multitenancy.*;
 import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoundException;
+import io.supertokens.readOnlyMode.ReadOnlyMode;
 import io.supertokens.saml.SAMLCertificate;
 import io.supertokens.pluginInterface.opentelemetry.WithinOtelSpan;
 import io.supertokens.session.refreshToken.RefreshTokenKey;
 import io.supertokens.signingkeys.AccessTokenSigningKey;
 import io.supertokens.signingkeys.JWTSigningKey;
+import io.supertokens.signingkeys.ReadOnlyModeSigningKey;
 import io.supertokens.signingkeys.SigningKeys;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.thirdparty.InvalidProviderConfigException;
@@ -100,6 +103,14 @@ public class MultitenancyHelper extends ResourceDistributor.SingletonResource {
         main.getResourceDistributor()
                 .setResource(new TenantIdentifier(null, null, null), RESOURCE_KEY, new MultitenancyHelper(main));
         if (getTenantInfo(main, new TenantIdentifier(null, null, null)) == null) {
+            if (ReadOnlyMode.isEnabled(main)) {
+                // Creating the default base tenant writes to the database. A core in read-only mode is pointed at
+                // a database that read-write cores have set up, and creates nothing itself.
+                throw new QuitProgramException(
+                        "Read-only mode: this database has no apps or tenants, so no read-write core has set it " +
+                                "up. A core in read-only mode creates nothing. Start a read-write core on this " +
+                                "database first.");
+            }
             // we create the default base tenant
             try {
                 Multitenancy.addNewOrUpdateAppOrTenant(main,
@@ -431,6 +442,7 @@ public class MultitenancyHelper extends ResourceDistributor.SingletonResource {
         RefreshTokenKey.loadForAllTenants(main, apps, tenantsThatChanged);
         SAMLCertificate.loadForAllTenants(main, apps, tenantsThatChanged);
         JWTSigningKey.loadForAllTenants(main, apps, tenantsThatChanged);
+        ReadOnlyModeSigningKey.loadForAllTenants(main, apps, tenantsThatChanged);
         SigningKeys.loadForAllTenants(main, apps, tenantsThatChanged);
         rememberAppsWithResourcesNotLoaded(apps);
     }
@@ -448,6 +460,7 @@ public class MultitenancyHelper extends ResourceDistributor.SingletonResource {
                         RefreshTokenKey.getInstance(app, main);
                         SAMLCertificate.getInstance(app, main);
                         JWTSigningKey.getInstance(app, main);
+                        ReadOnlyModeSigningKey.getInstance(app, main);
                         SigningKeys.getInstance(app, main);
                     } catch (TenantOrAppNotFoundException e) {
                         notLoaded.add(app);

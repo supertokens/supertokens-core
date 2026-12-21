@@ -22,6 +22,7 @@ import io.supertokens.StorageAndUserIdMapping;
 import io.supertokens.config.Config;
 import io.supertokens.config.CoreConfig;
 import io.supertokens.exceptions.QuitProgramException;
+import io.supertokens.exceptions.ReadOnlyModeException;
 import io.supertokens.featureflag.exceptions.FeatureNotEnabledException;
 import io.supertokens.multitenancy.MultitenancyHelper;
 import io.supertokens.multitenancy.exception.BadPermissionException;
@@ -33,6 +34,7 @@ import io.supertokens.pluginInterface.multitenancy.AppIdentifier;
 import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
 import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoundException;
 import io.supertokens.pluginInterface.opentelemetry.WithinOtelSpan;
+import io.supertokens.readOnlyMode.ReadOnlyMode;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.useridmapping.UserIdType;
 import io.supertokens.utils.SemVer;
@@ -46,9 +48,11 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.apache.catalina.filters.RemoteAddrFilter;
 import org.jetbrains.annotations.TestOnly;
 
+import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
@@ -136,7 +140,11 @@ public abstract class WebserverAPI extends HttpServlet {
         super();
         this.main = main;
         this.rid = rid;
+        // Read here and not per request: the mode does not change while the process runs.
+        this.coreRunsInReadOnlyMode = main != null && ReadOnlyMode.isEnabled(main);
     }
+
+    private final boolean coreRunsInReadOnlyMode;
 
     public String getRID() {
         return this.rid;
@@ -216,6 +224,75 @@ public abstract class WebserverAPI extends HttpServlet {
      */
     public RouteScope getRouteScope() {
         return RouteScope.DATA_PLANE;
+    }
+
+    /**
+     * Whether this API serves requests while the core runs in read-only mode ({@code read_only_mode}). Such a core
+     * never writes to its database, so this is false by default and an API has to opt in. An API that does must work
+     * with reads only, and also when the database is a replica that may not have received the latest writes yet: what
+     * it cannot decide from what it reads, it reports with a {@link ReadOnlyModeException}, never as an error that
+     * the caller could take for a rejected credential. Every other API is answered with 503 and a
+     * {@code Retry-After} header before it runs. {@code ReadOnlyModeApiGateTest} holds the complete list.
+     */
+    protected boolean isAvailableInReadOnlyMode() {
+        return false;
+    }
+
+    // retryAfterSeconds: what can end the reason for the 503 (see the RETRY_AFTER constants of ReadOnlyMode).
+    private void sendReadOnlyModeUnavailable(HttpServletResponse resp, String message, String retryAfterSeconds)
+            throws IOException {
+        resp.setHeader("Retry-After", retryAfterSeconds);
+        sendTextResponse(503, message, resp);
+    }
+
+    // The exception of the given type in e, also when an API had to wrap it in a ServletException to declare it.
+    // null when e is any other failure.
+    @Nullable
+    private static <T extends Throwable> T exceptionIn(Exception e, Class<T> type) {
+        Throwable cause = e instanceof ServletException ? ((ServletException) e).getRootCause() : e;
+        return type.isInstance(cause) ? type.cast(cause) : null;
+    }
+
+    // What a read-only core answers for an app or a tenant it has not loaded.
+    private static final String READ_ONLY_MODE_APP_OR_TENANT_UNKNOWN =
+            "The core is running in read-only mode and does not know this app or tenant. Retry later.";
+    // ...and when it could not read its database at all.
+    private static final String READ_ONLY_MODE_DATABASE_UNREADABLE =
+            "The core is running in read-only mode and could not read from its database. Retry later.";
+
+    // How often a core in read-only mode logs that it could not read its database: at most once in this long,
+    // however many requests that fails.
+    private static final long DATABASE_UNREADABLE_LOG_INTERVAL_MILLIS = 10 * 1000;
+    private static final AtomicLong databaseUnreadableLoggedAt = new AtomicLong();
+    private static final AtomicLong databaseUnreadableRequests = new AtomicLong();
+
+    // For a request that a core in read-only mode could not serve because its database could not be read: how
+    // many requests failed that way since the last one that was logged, including this one. null when this is not
+    // one to log, as another was in the last DATABASE_UNREADABLE_LOG_INTERVAL_MILLIS.
+    @Nullable
+    private static Long databaseUnreadableSinceLastLog() {
+        long now = System.currentTimeMillis();
+        long loggedAt = databaseUnreadableLoggedAt.get();
+        databaseUnreadableRequests.incrementAndGet();
+        if (now - loggedAt < DATABASE_UNREADABLE_LOG_INTERVAL_MILLIS
+                || !databaseUnreadableLoggedAt.compareAndSet(loggedAt, now)) {
+            return null;
+        }
+        return databaseUnreadableRequests.getAndSet(0);
+    }
+
+    // Read-only mode: the host of this request when this core does not know it as a connection URI domain, else
+    // null. Such a request is handled as one for the base domain (see getConnectionUriDomain), but the host can be
+    // a domain that a read-write core created while this core runs: its database can be a replica, which gets none
+    // of the notifications the cores send each other and can lag behind. A credential that is read with the key of
+    // the app the request names is then read for the wrong app, so the API is told (session refresh does).
+    @Nullable
+    protected String getHostTheCoreDoesNotKnow(HttpServletRequest req) throws ServletException {
+        if (!coreRunsInReadOnlyMode) {
+            return null;
+        }
+        String host = Utils.normalizeAndValidateConnectionUriDomain(req.getServerName(), false);
+        return MultitenancyHelper.getInstance(main).isConnectionUriDomainPresentInDb(host) ? null : host;
     }
 
     protected String getApiKeyFromRequest(HttpServletRequest req) {
@@ -637,6 +714,19 @@ public abstract class WebserverAPI extends HttpServlet {
                 authenticatedForAnExistingApp = assertThatAPIKeyCheckPasses(req);
             }
 
+            // In read-only mode only the APIs that opted in are served (see isAvailableInReadOnlyMode). The others
+            // are answered here: after the API-key check, so that a caller without a key learns nothing, and before
+            // the concurrency cap and any database work, so that a rejected request costs neither.
+            if (!isAvailableInReadOnlyMode() && coreRunsInReadOnlyMode) {
+                Logging.info(main, tenantIdentifier,
+                        "API called: " + req.getRequestURI() + ". Method: " + req.getMethod()
+                                + ". Not served: the core runs in read-only mode.", false);
+                sendReadOnlyModeUnavailable(resp,
+                        "This API is not available while the core runs in read-only mode.",
+                        ReadOnlyMode.RETRY_AFTER_NOT_SERVED_SECONDS);
+                return;
+            }
+
             // Per-CUD in-flight concurrency cap, enforced only while the request pool is saturated. The CUD comes
             // from the Host header, which any client sets, so a request is charged to a CUD's quota only once it
             // has passed the API-key check for an app that exists under that CUD. Everything else on the main
@@ -699,6 +789,47 @@ public abstract class WebserverAPI extends HttpServlet {
             super.service(req, resp);
 
         } catch (Exception e) {
+            ReadOnlyModeException readOnlyModeException = exceptionIn(e, ReadOnlyModeException.class);
+            if (readOnlyModeException != null) {
+                // The core runs in read-only mode and could not answer from what it reads (for example because the
+                // database is a replica that lags behind). The caller should keep its credentials and try again, so
+                // this is an expected answer and not an error.
+                Logging.debug(main, tenantIdentifier, "Read-only mode: " + readOnlyModeException.getMessage());
+                sendReadOnlyModeUnavailable(resp, readOnlyModeException.getMessage(),
+                        readOnlyModeException.retryAfterSeconds);
+                return;
+            }
+            if (coreRunsInReadOnlyMode) {
+                TenantOrAppNotFoundException appOrTenantNotFound = exceptionIn(e, TenantOrAppNotFoundException.class);
+                if (appOrTenantNotFound != null) {
+                    // The app or tenant can be one that a read-write core created while this core runs and that
+                    // this core has not read from the database again yet (it does so every few seconds, and its
+                    // database can be a replica that lags behind). That is not a final answer: the caller is told to
+                    // try again instead of being told that the app or tenant does not exist.
+                    Logging.debug(main, tenantIdentifier,
+                            "Read-only mode: app or tenant not loaded => " + appOrTenantNotFound.getMessage());
+                    sendReadOnlyModeUnavailable(resp, READ_ONLY_MODE_APP_OR_TENANT_UNKNOWN,
+                            ReadOnlyMode.RETRY_AFTER_NOT_READ_YET_SECONDS);
+                    return;
+                }
+                StorageQueryException notRead = exceptionIn(e, StorageQueryException.class);
+                if (notRead != null) {
+                    // The database of a read-only core can be a replica that is briefly away, and every API it
+                    // serves reads it. What went wrong is logged, for the operator; the caller gets a retry and
+                    // none of the database's own words about it. It is logged once in a while and not per request:
+                    // a database that is away fails every request, and all of them saying so would leave no room
+                    // for anything else in the log.
+                    Long failedRequests = databaseUnreadableSinceLastLog();
+                    if (failedRequests != null) {
+                        Logging.error(main, tenantIdentifier, "Read-only mode: could not read from the database for "
+                                + req.getMethod() + " " + req.getRequestURI() + " (" + failedRequests
+                                + " request(s) that way since the last such line)", Main.isTesting, notRead);
+                    }
+                    sendReadOnlyModeUnavailable(resp, READ_ONLY_MODE_DATABASE_UNREADABLE,
+                            ReadOnlyMode.RETRY_AFTER_LAG_SECONDS);
+                    return;
+                }
+            }
             Logging.error(main, tenantIdentifier,
                     "API threw an exception: " + req.getMethod() + " " + req.getRequestURI(),
                     Main.isTesting, e);

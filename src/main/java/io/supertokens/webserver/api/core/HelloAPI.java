@@ -52,6 +52,13 @@ public class HelloAPI extends WebserverAPI {
     }
 
     @Override
+    protected boolean isAvailableInReadOnlyMode() {
+        // The readiness check has to work on a read-only core too. It reads one entry from the database and
+        // writes nothing, so a replica answers it.
+        return true;
+    }
+
+    @Override
     public RouteScope getRouteScope() {
         // Existing readiness check (with its DB round-trip). Served on the admin pool as well as the main port,
         // permanently — existing callers on the main port must keep working. Never forced to ADMIN_ONLY.

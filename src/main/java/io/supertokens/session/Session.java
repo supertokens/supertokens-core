@@ -29,6 +29,7 @@ import io.supertokens.config.Config;
 import io.supertokens.config.CoreConfig;
 import io.supertokens.exceptions.AccessTokenPayloadError;
 import io.supertokens.exceptions.AccessTokenValidityOutOfRangeException;
+import io.supertokens.exceptions.ReadOnlyModeException;
 import io.supertokens.exceptions.RefreshTokenReuseSubtype;
 import io.supertokens.exceptions.TokenTheftDetectedException;
 import io.supertokens.exceptions.TryRefreshTokenException;
@@ -45,6 +46,7 @@ import io.supertokens.pluginInterface.authRecipe.LoginMethod;
 import io.supertokens.pluginInterface.authRecipe.sqlStorage.AuthRecipeSQLStorage;
 import io.supertokens.pluginInterface.exceptions.StorageQueryException;
 import io.supertokens.pluginInterface.exceptions.StorageTransactionLogicException;
+import io.supertokens.pluginInterface.jwt.JWTSigningKeyInfo;
 import io.supertokens.pluginInterface.multitenancy.AppIdentifier;
 import io.supertokens.pluginInterface.multitenancy.TenantConfig;
 import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
@@ -65,6 +67,8 @@ import io.supertokens.session.info.TokenInfo;
 import io.supertokens.session.jwt.JWT;
 import io.supertokens.session.refreshToken.RefreshToken;
 import io.supertokens.session.refreshToken.RefreshTokenKey;
+import io.supertokens.readOnlyMode.ReadOnlyMode;
+import io.supertokens.signingkeys.ReadOnlyModeSigningKey;
 import io.supertokens.signingkeys.SigningKeys;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.useridmapping.UserIdMapping;
@@ -85,6 +89,7 @@ import java.security.NoSuchAlgorithmException;
 import java.security.SignatureException;
 import java.security.spec.InvalidKeySpecException;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import io.supertokens.auditlog.UnauditedTransaction;
 
@@ -237,6 +242,7 @@ public class Session {
         // Reject a protected claim in the JWT payload before the session row is written. The access token is
         // minted after the locked insert (GHSA-2pc4-vw9j-454c), so leaving this to AccessTokenInfo.toJSON() would
         // fail the request but keep the session row. V1/V2 nest the payload under userData, so nothing collides.
+        AccessTokenInfo.withoutDegradedClaim(userDataInJWT);
         if (version != AccessToken.VERSION.V1 && version != AccessToken.VERSION.V2 &&
                 Arrays.stream(AccessTokenInfo.getRequiredAndProtectedProps(version)).anyMatch(userDataInJWT::has)) {
             throw new AccessTokenPayloadError("The user payload contains protected field");
@@ -868,7 +874,7 @@ public class Session {
             UnsupportedJWTSigningAlgorithmException, AccessTokenPayloadError, TenantOrAppNotFoundException,
             AccessTokenValidityOutOfRangeException {
         return refreshSession(appIdentifier, main, refreshToken, antiCsrfToken, enableAntiCsrf, accessTokenVersion,
-                shouldUseStaticKey, cdiVersion, accessTokenValidity, null);
+                shouldUseStaticKey, cdiVersion, accessTokenValidity, null, null);
     }
 
     // accessTokenValidity (ms): the optional per-mint access token validity override (PLAN-002 decision 11,
@@ -879,19 +885,37 @@ public class Session {
     // recordTokenRefreshFor: the caller's throttle decision for the token_refresh activity event, asked with the
     // refreshed session's user id; null records none. On SQL storages a recorded event is written in the
     // refresh's own transaction, so a failed event write fails the refresh and nothing commits.
+    //
+    // hostTheCoreDoesNotKnow: read-only mode only, the host of the request when this core does not know it as a
+    // connection URI domain (see WebserverAPI.getHostTheCoreDoesNotKnow); null for every other call.
     public static SessionInformationHolder refreshSession(AppIdentifier appIdentifier, Main main,
                                                           @Nonnull String refreshToken,
                                                           @Nullable String antiCsrfToken, boolean enableAntiCsrf,
                                                           AccessToken.VERSION accessTokenVersion,
                                                           Boolean shouldUseStaticKey, SemVer cdiVersion,
                                                           @Nullable Long accessTokenValidity,
-                                                          @Nullable Predicate<String> recordTokenRefreshFor)
+                                                          @Nullable Predicate<String> recordTokenRefreshFor,
+                                                          @Nullable String hostTheCoreDoesNotKnow)
             throws StorageTransactionLogicException,
             UnauthorisedException, StorageQueryException, TokenTheftDetectedException,
             UnsupportedJWTSigningAlgorithmException, AccessTokenPayloadError, TenantOrAppNotFoundException,
             AccessTokenValidityOutOfRangeException {
-        RefreshToken.RefreshTokenInfo refreshTokenInfo = RefreshToken.getInfoFromRefreshToken(appIdentifier, main,
-                refreshToken);
+        RefreshToken.RefreshTokenInfo refreshTokenInfo;
+        try {
+            refreshTokenInfo = RefreshToken.getInfoFromRefreshToken(appIdentifier, main, refreshToken);
+        } catch (UnauthorisedException e) {
+            if (ReadOnlyMode.isEnabled(main) && hostTheCoreDoesNotKnow != null) {
+                // Read-only mode: the request was handled as one for the base domain's app, and its token was read
+                // with that app's key. The host can be a domain this core has not read of yet (see
+                // WebserverAPI.getHostTheCoreDoesNotKnow), so this can be a good token that was read with the wrong
+                // key. The caller is then asked to retry, like for everything else this core cannot confirm from its
+                // database: rejecting the token could sign a user out. Only under a domain this core knows is a
+                // token that does not open rejected.
+                throw new ReadOnlyModeException(READ_ONLY_MODE_DOMAIN_UNKNOWN,
+                        ReadOnlyMode.RETRY_AFTER_NOT_READ_YET_SECONDS);
+            }
+            throw e;
+        }
 
         if (enableAntiCsrf && refreshTokenInfo.antiCsrfToken != null) {
             // anti csrf is enabled, and the refresh token contains an anticsrf token (it's not the older version)
@@ -903,9 +927,174 @@ public class Session {
         TenantIdentifier tenantIdentifier = refreshTokenInfo.tenantIdentifier;
         Storage storage = StorageLayer.getStorage(refreshTokenInfo.tenantIdentifier, main);
         validateAccessTokenValidityOverride(tenantIdentifier, main, accessTokenValidity);
+        if (ReadOnlyMode.isEnabled(main)) {
+            return refreshSessionReadOnly(tenantIdentifier, storage, main, refreshToken, refreshTokenInfo,
+                    enableAntiCsrf, accessTokenVersion, shouldUseStaticKey, accessTokenValidity);
+        }
         return refreshSessionHelper(
                 tenantIdentifier, storage, main, refreshToken, refreshTokenInfo, enableAntiCsrf, accessTokenVersion,
                 shouldUseStaticKey, cdiVersion, accessTokenValidity, recordTokenRefreshFor);
+    }
+
+    private static final String READ_ONLY_MODE_SESSION_UNKNOWN =
+            "The core is running in read-only mode and could not confirm this session from its database. " +
+                    "Retry later.";
+    private static final String READ_ONLY_MODE_DOMAIN_UNKNOWN =
+            "The core is running in read-only mode and does not know the domain this request was sent to. " +
+                    "Retry later.";
+
+    // Read-only mode: this core may not write, so a refresh here rotates nothing, records nothing and revokes
+    // nothing. The refresh token is checked against the session as the database has it and only a new access
+    // token is minted. The refresh token is returned unchanged, so the token chain is exactly as it was, and the
+    // first refresh on a read-write core afterwards rotates it as if the outage had not happened.
+    //
+    // What the database says cannot be taken as final, because it can be a replica that lags behind the primary: a
+    // session it does not have yet, or a token that is not the current one in its copy, can be lag rather than a
+    // rejected credential. Every outcome that depends on the session row is therefore reported with a
+    // ReadOnlyModeException (503, retry later) and never as unauthorised, so that a lagging replica cannot sign a
+    // user out. Of what was decided before the session was read (in refreshSession) only the anti-CSRF check is
+    // final: a token that does not open is rejected there only under a domain this core knows.
+    //
+    // The session's current refresh token is served, and so is a child of it: a refresh with CDI 5.5 or earlier
+    // hands out a child and promotes it in the database only when it is used the next time, so with those versions
+    // the token a client holds is usually such a child, also on a replica that is fully up to date. Any other
+    // token, a previous one or a child of a branch that was rotated out, gets the retry answer: a read-write core
+    // answers it by revoking the session, which this core cannot do, and telling the two apart needs that write.
+    //
+    // The access token carries the degraded claim (AccessTokenInfo.DEGRADED_CLAIM), next to the session payload
+    // and not inside it. A session that uses the dynamic signing key gets the key of read-only mode
+    // (ReadOnlyModeSigningKey) when the database has it, and else its usual key; a session that uses the static
+    // key keeps that key, because an SDK refuses an access token of such a session that was signed with any other
+    // key. So it is the claim that marks the token, in every case, and not the key.
+    private static SessionInformationHolder refreshSessionReadOnly(
+            TenantIdentifier tenantIdentifier, Storage storage, Main main, @Nonnull String refreshToken,
+            RefreshToken.RefreshTokenInfo refreshTokenInfo, boolean enableAntiCsrf,
+            AccessToken.VERSION accessTokenVersion, Boolean shouldUseStaticKey, @Nullable Long accessTokenValidity)
+            throws StorageTransactionLogicException, UnauthorisedException, StorageQueryException,
+            UnsupportedJWTSigningAlgorithmException, AccessTokenPayloadError, TenantOrAppNotFoundException {
+        SessionStorage sessionStorage = StorageUtils.getSessionStorage(storage);
+        if (sessionStorage.getType() != STORAGE_TYPE.SQL) {
+            // Main.init refuses to start a read-only core on another storage type, so this is not reached.
+            throw new ReadOnlyModeException("Session refresh in read-only mode is supported with SQL storages only.",
+                    ReadOnlyMode.RETRY_AFTER_NOT_SERVED_SECONDS);
+        }
+        try {
+            // In read-only mode these only read: the key caches are filled from the database and no key is created
+            // (see AccessTokenSigningKey, JWTSigningKey and RefreshTokenKey).
+            warmSigningMaterial(tenantIdentifier, main);
+            // What the read-write refresh reads as well (see getSessionInfo_Transaction), so that the session's
+            // user id is the one it reports: for a linked login method the primary user's id. In a transaction of
+            // its own that takes no row lock and cannot write (see SessionSQLStorage.getSessionInfo), as a
+            // database that refuses writes needs.
+            io.supertokens.pluginInterface.session.SessionInfo sessionInfo;
+            try {
+                sessionInfo = ((SessionSQLStorage) sessionStorage).getSessionInfo(tenantIdentifier,
+                        refreshTokenInfo.sessionHandle);
+            } catch (UnsupportedOperationException e) {
+                // Logged with the cause, which names the storage: that is for the operator and not for the caller.
+                Logging.error(main, tenantIdentifier,
+                        "Read-only mode: the storage cannot read a session without locking it", false, e);
+                throw new ReadOnlyModeException("Session refresh in read-only mode needs a storage that reads a " +
+                        "session without locking it, and this one cannot.",
+                        ReadOnlyMode.RETRY_AFTER_NOT_SERVED_SECONDS);
+            }
+            if (sessionInfo == null || sessionInfo.expiry <= System.currentTimeMillis()) {
+                throw new ReadOnlyModeException(READ_ONLY_MODE_SESSION_UNKNOWN);
+            }
+            String presentedHash = Utils.hashSHA256(Utils.hashSHA256(refreshToken));
+            boolean isTheCurrentOne = presentedHash.equals(sessionInfo.refreshTokenHash2);
+            if (!isTheCurrentOne && !refreshTokenChildMatches(refreshTokenInfo, sessionInfo.refreshTokenHash2)) {
+                throw new ReadOnlyModeException(READ_ONLY_MODE_SESSION_UNKNOWN);
+            }
+
+            boolean useStaticKey = shouldUseStaticKey != null ? shouldUseStaticKey : sessionInfo.useStaticKey;
+            String antiCsrfToken = null;
+            if (enableAntiCsrf) {
+                // The refresh token is returned unchanged, so it keeps the anti-CSRF token embedded in it, and the
+                // access token has to carry that same one. A refresh token from before anti-CSRF existed has none:
+                // it gets a fresh one for the access token only. It is not stored, so nothing is written.
+                antiCsrfToken = refreshTokenInfo.antiCsrfToken != null
+                        ? refreshTokenInfo.antiCsrfToken
+                        : UUID.randomUUID().toString();
+            }
+            // A session that uses the dynamic signing key gets the key of read-only mode, when the database has
+            // it. A session that uses the static key keeps that key, and so do the two oldest access token
+            // formats, which are not JWTs (see AccessToken.createNewAccessToken).
+            boolean getsTheKeyOfReadOnlyMode = !useStaticKey && accessTokenVersion != AccessToken.VERSION.V1
+                    && accessTokenVersion != AccessToken.VERSION.V2;
+            JWTSigningKeyInfo keyOfReadOnlyMode = getsTheKeyOfReadOnlyMode
+                    ? ReadOnlyModeSigningKey.getInstance(tenantIdentifier.toAppIdentifier(), main).get()
+                    : null;
+            JsonObject userDataInJWT = sessionInfo.userDataInJWT;
+            if (userDataInJWT.has(AccessTokenInfo.DEGRADED_CLAIM)) {
+                // The stored payload has a claim of the mark's name. No core of this version stores one (see
+                // AccessTokenInfo.withoutDegradedClaim), so an application gave it before the upgrade. The mark
+                // takes its place in the token, and the stored payload stays as it is, like everything else: the
+                // session is not signed out for a name that happened to be taken.
+                userDataInJWT = userDataInJWT.deepCopy();
+                AccessTokenInfo.withoutDegradedClaim(userDataInJWT);
+            }
+            TokenInfo accessToken = AccessToken.createNewAccessToken(tenantIdentifier, main,
+                    refreshTokenInfo.sessionHandle, sessionInfo.recipeUserId, sessionInfo.userId,
+                    Utils.hashSHA256(refreshToken),
+                    // The access token is for the refresh token as it was presented, and says of it what the
+                    // access token of a read-write core says of a current refresh token (that it is its own, with
+                    // no parent) or of a child of the current one (its parent, as the token names it).
+                    isTheCurrentOne ? null : refreshTokenInfo.parentRefreshTokenHash1,
+                    userDataInJWT, antiCsrfToken, null, accessTokenVersion, useStaticKey,
+                    // No jitter: the validity below is a cap, and the token lives exactly as long as it says.
+                    false,
+                    readOnlyModeAccessTokenValidity(tenantIdentifier, main, accessTokenValidity, sessionInfo.expiry),
+                    keyOfReadOnlyMode,
+                    // The degraded claim (see AccessTokenInfo.DEGRADED_CLAIM).
+                    true);
+
+            TokenInfo unchangedRefreshToken = new TokenInfo(refreshToken, sessionInfo.expiry,
+                    sessionInfo.timeCreated);
+            TokenInfo idRefreshToken = new TokenInfo(UUID.randomUUID().toString(), unchangedRefreshToken.expiry,
+                    unchangedRefreshToken.createdTime);
+            SessionInformationHolder refreshed = new SessionInformationHolder(
+                    new SessionInfo(refreshTokenInfo.sessionHandle, sessionInfo.userId,
+                            sessionInfo.recipeUserId, sessionInfo.userDataInJWT, tenantIdentifier.getTenantId()),
+                    accessToken, unchangedRefreshToken, idRefreshToken, antiCsrfToken);
+            logFirstReadOnlyModeRefresh(main, tenantIdentifier);
+            return refreshed;
+        } catch (NoSuchAlgorithmException | InvalidKeyException | InvalidKeySpecException | SignatureException e) {
+            throw new StorageTransactionLogicException(e);
+        }
+    }
+
+    // Read-only mode mints short-lived tokens only: at most read_only_mode_access_token_validity_seconds, never
+    // for longer than the session's own validity or than the validity the caller asked for, and never past the
+    // session's expiry. The session is not extended here, as a refresh on a read-write core extends it, so an
+    // access token that outlived it would be valid after the session ended.
+    private static long readOnlyModeAccessTokenValidity(TenantIdentifier tenantIdentifier, Main main,
+                                                        @Nullable Long accessTokenValidity, long sessionExpiry)
+            throws TenantOrAppNotFoundException {
+        long validity = Config.getConfig(tenantIdentifier, main).getAccessTokenValidityInMillis();
+        if (accessTokenValidity != null) {
+            validity = Math.min(validity, accessTokenValidity);
+        }
+        validity = Math.min(validity, Config.getBaseConfig(main).getReadOnlyModeAccessTokenValidityInMillis());
+        validity = Math.min(validity, sessionExpiry - System.currentTimeMillis());
+        if (validity <= 0) {
+            // The session ended between the read above and now.
+            throw new ReadOnlyModeException(READ_ONLY_MODE_SESSION_UNKNOWN);
+        }
+        return validity;
+    }
+
+    // One warning per process, with the first refresh it serves in read-only mode, so that the mode is visible in
+    // the logs of a core that has been running for a while and not only at its start.
+    private static final AtomicBoolean readOnlyModeRefreshLogged = new AtomicBoolean(false);
+
+    private static void logFirstReadOnlyModeRefresh(Main main, TenantIdentifier tenantIdentifier) {
+        if (readOnlyModeRefreshLogged.compareAndSet(false, true)) {
+            Logging.warn(main, tenantIdentifier,
+                    "Read-only mode: this core is serving session refreshes without rotating the refresh token, " +
+                            "so refresh tokens are not rotated and sessions are not revoked while it does. Route " +
+                            "traffic back to a read-write core when the primary database can take writes again.");
+        }
     }
 
     // True when the presented refresh token is a child (via its token-internal parent hash) of the refresh
@@ -2030,6 +2219,9 @@ public class Session {
                                      String sessionHandle, @Nullable JsonObject sessionData,
                                      @Nullable JsonObject jwtData, AccessToken.VERSION version)
             throws StorageQueryException, UnauthorisedException, AccessTokenPayloadError {
+        if (jwtData != null) {
+            AccessTokenInfo.withoutDegradedClaim(jwtData);
+        }
         if (jwtData != null &&
                 Arrays.stream(AccessTokenInfo.getRequiredAndProtectedProps(version)).anyMatch(jwtData::has)) {
             throw new AccessTokenPayloadError("The user payload contains protected field");
@@ -2054,6 +2246,10 @@ public class Session {
                                                   String sessionHandle, @Nullable JsonObject sessionData,
                                                   @Nullable JsonObject jwtData)
             throws StorageQueryException, UnauthorisedException {
+        if (jwtData != null) {
+            // The core's own claim is not stored in a session payload (see updateSession above).
+            AccessTokenInfo.withoutDegradedClaim(jwtData);
+        }
 
         io.supertokens.pluginInterface.session.SessionInfo session = StorageUtils.getSessionStorage(storage)
                 .getSession(tenantIdentifier, sessionHandle);

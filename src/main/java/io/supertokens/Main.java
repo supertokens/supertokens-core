@@ -39,16 +39,27 @@ import io.supertokens.cronjobs.syncCoreConfigWithDb.SyncCoreConfigWithDb;
 import io.supertokens.cronjobs.telemetry.Telemetry;
 import io.supertokens.emailpassword.PasswordHashing;
 import io.supertokens.exceptions.QuitProgramException;
+import io.supertokens.exceptions.ReadOnlyModeException;
 import io.supertokens.featureflag.FeatureFlag;
 import io.supertokens.jwt.exceptions.UnsupportedJWTSigningAlgorithmException;
 import io.supertokens.cacheInvalidation.CacheInvalidation;
 import io.supertokens.multitenancy.MultitenancyHelper;
 import io.supertokens.output.Logging;
+import io.supertokens.pluginInterface.STORAGE_TYPE;
+import io.supertokens.pluginInterface.Storage;
 import io.supertokens.pluginInterface.exceptions.DbInitException;
 import io.supertokens.pluginInterface.exceptions.InvalidConfigException;
 import io.supertokens.pluginInterface.exceptions.SchemaMismatchException;
 import io.supertokens.pluginInterface.exceptions.StorageQueryException;
+import io.supertokens.pluginInterface.exceptions.StorageTransactionLogicException;
+import io.supertokens.pluginInterface.multitenancy.AppIdentifier;
+import io.supertokens.pluginInterface.multitenancy.TenantConfig;
 import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
+import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoundException;
+import io.supertokens.readOnlyMode.ReadOnlyMode;
+import io.supertokens.session.refreshToken.RefreshTokenKey;
+import io.supertokens.signingkeys.AccessTokenSigningKey;
+import io.supertokens.signingkeys.ReadOnlyModeSigningKey;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.telemetry.TelemetryProvider;
 import io.supertokens.useridmapping.UserIdMapping;
@@ -65,7 +76,9 @@ import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 public class Main {
@@ -74,6 +87,13 @@ public class Main {
     public static boolean isTesting = false;
     // this flag is used in ProcessBulkImportUsersCronJobTest to skip the user validation
     public static boolean isTesting_skipBulkImportUserValidationInCronJob = false;
+
+    private static final String READ_ONLY_MODE_NOTICE =
+            "This core is running in READ-ONLY MODE (read_only_mode: true): it never writes to its database. It " +
+                    "serves session refresh, without rotating the refresh token, and /.well-known/jwks.json, " +
+                    "/apiversion, /hello, /livez and /global-request-stats. Every other API answers 503 with a " +
+                    "Retry-After header. It runs one job only, which reloads apps, tenants and their settings from " +
+                    "the database.";
 
     // this is a special variable that will be set to true by TestingProcessManager
     public static boolean makeConsolePrintSilent = false;
@@ -187,6 +207,16 @@ public class Main {
             throw new QuitProgramException(e);
         }
 
+        if (ReadOnlyMode.isEnabled(this) && StorageLayer.isInMemDb(this)) {
+            // Without a storage plugin the core falls back to an in-memory database, which is empty at every
+            // start: there would be no session to refresh.
+            throw new QuitProgramException("Read-only mode reads a database that read-write cores have set up, " +
+                    "but no storage plugin is configured, so this core would use an empty in-memory database.");
+        }
+        if (ReadOnlyMode.isEnabled(this) && StorageLayer.getBaseStorage(this).getType() != STORAGE_TYPE.SQL) {
+            throw new QuitProgramException("Read-only mode is supported with SQL storages only.");
+        }
+
         // init file logging
         Logging.initFileLogging(this);
 
@@ -207,7 +237,9 @@ public class Main {
             }
         }
         try {
-            StorageLayer.getBaseStorage(this).initStorage(true, List.of());
+            // In read-only mode the storage creates only its connection pools: the schema and the tenants
+            // already exist, and on a database that refuses writes their creation would fail.
+            StorageLayer.getBaseStorage(this).initStorage(true, List.of(), ReadOnlyMode.storageInitMode(this));
         } catch (DbInitException e) {
             throw new QuitProgramException(e);
         }
@@ -272,6 +304,10 @@ public class Main {
             MultitenancyHelper.getInstance(this).loadSigningKeys(new ArrayList<>());
         } catch (UnsupportedJWTSigningAlgorithmException e) {
             throw new QuitProgramException(e);
+        }
+        if (ReadOnlyMode.isEnabled(this)) {
+            assertReadOnlyModeHasItsSigningMaterial();
+            warnAboutDatabasesReachedAsStored();
         }
 
         // starts removing old session cronjob
@@ -352,6 +388,117 @@ public class Main {
                 getPort(this) + " with PID: " + ProcessHandle.current().
 
                 pid(), true);
+
+        if (ReadOnlyMode.isEnabled(this)) {
+            // Logged at WARN as well, so that it is in the error log of a core that has been running for a while.
+            Logging.warn(this, TenantIdentifier.BASE_TENANT, READ_ONLY_MODE_NOTICE);
+            Logging.info(this, TenantIdentifier.BASE_TENANT, READ_ONLY_MODE_NOTICE, true);
+        }
+    }
+
+    // A core in read-only mode creates nothing, so the keys session refresh signs with have to be in the database
+    // already. They are read here, before the core serves anything, so that what is missing is said once and
+    // clearly. These are the keys of sessions that use the dynamic signing key, which is what sessions created from
+    // CDI 5.0 on do: the refresh token key and the access token signing key. Sessions that use a static key are
+    // signed with a JWT signing key, which was there when they were created, so that one is not asked for here.
+    // Each check only reads: in read-only mode the key loaders do not create keys.
+    //
+    // The database this core is configured with is what every session depends on that is not in an app on a
+    // database of its own. When that one has no signing material, or cannot be read, the core refuses to start: a
+    // retry answer on every refresh would only hide a core that is pointed at the wrong database. For an app on
+    // another database the core starts all the same, because that database can be the one that is away while all
+    // the others answer: until it can be read, session refresh for that app is answered with 503 and Retry-After
+    // (see the key loaders in read-only mode, and WebserverAPI). One database must not keep the sessions of all
+    // the others from being refreshed.
+    private void assertReadOnlyModeHasItsSigningMaterial() {
+        Set<AppIdentifier> apps = new LinkedHashSet<>();
+        for (TenantConfig tenant : MultitenancyHelper.getInstance(this).getAllTenants()) {
+            apps.add(tenant.tenantIdentifier.toAppIdentifier());
+        }
+        AppIdentifier ofTheCore = TenantIdentifier.BASE_TENANT.toAppIdentifier();
+        for (AppIdentifier app : apps) {
+            if (StorageLayer.isStorageStillInitialising(this, app)) {
+                // Its keys are loaded on first use, like the loaders above do; a missing one is logged there.
+                continue;
+            }
+            String missing = null;
+            Exception notRead = null;
+            try {
+                RefreshTokenKey.getInstance(app, this).getKey();
+                if (AccessTokenSigningKey.getInstance(app, this).getOrCreateAndGetSigningKeys().isEmpty()) {
+                    missing = "there is no access token signing key";
+                }
+            } catch (ReadOnlyModeException e) {
+                // The read-only mode guards say what is missing.
+                missing = e.getMessage();
+            } catch (StorageQueryException | StorageTransactionLogicException | TenantOrAppNotFoundException e) {
+                notRead = e;
+            }
+            if (notRead != null) {
+                String report = "Read-only mode: the signing material of app " + app.getAsPublicTenantIdentifier()
+                        + " could not be read from its database, and a core in this mode may not create it. Start "
+                        + "a read-write core on that database once, and see why it cannot be read from here.";
+                if (app.equals(ofTheCore)) {
+                    throw new QuitProgramException(report);
+                }
+                Logging.error(this, app.getAsPublicTenantIdentifier(), report + " This core starts all the same, " +
+                        "and answers session refresh for that app with 503 until it can be read.", true, notRead);
+                continue;
+            }
+            if (missing != null) {
+                String report = "Read-only mode: this database is missing signing material that a core in this " +
+                        "mode may not create, for app " + app.getAsPublicTenantIdentifier() + ": " + missing +
+                        ". Start a read-write core on this database once to create it.";
+                if (app.equals(ofTheCore)) {
+                    throw new QuitProgramException(report);
+                }
+                Logging.error(this, app.getAsPublicTenantIdentifier(), report + " This core starts all the same, " +
+                        "and answers session refresh for that app with 503 until the key is there.", true);
+                continue;
+            }
+            try {
+                if (ReadOnlyModeSigningKey.getInstance(app, this).get() == null) {
+                    // Not required to refresh: the usual key is used, and the database is looked at again later.
+                    Logging.warn(this, app.getAsPublicTenantIdentifier(),
+                            "Read-only mode: this database has no read-only mode signing key for this app, so the "
+                                    + "access tokens this core mints are signed with the session's usual key. A "
+                                    + "core that is not in read-only mode creates that key when it starts on this "
+                                    + "database.");
+                }
+            } catch (StorageQueryException | StorageTransactionLogicException | TenantOrAppNotFoundException |
+                     ReadOnlyModeException e) {
+                Logging.error(this, app.getAsPublicTenantIdentifier(),
+                        "Could not read the read-only mode signing key", false, e);
+            }
+        }
+    }
+
+    // Apps and tenants can be on a database of their own, at connection settings that are stored in the database
+    // itself and not in this core's configuration. A core in read-only mode is pointed at a read replica through
+    // its own configuration, which says nothing about those: it connects to each of them at the address stored for
+    // it, which can be a primary. Whatever it connects to, its connections refuse writes (see the storage plugin),
+    // so that is said here, and not made a reason not to start.
+    private void warnAboutDatabasesReachedAsStored() {
+        Set<TenantIdentifier> elsewhere = new LinkedHashSet<>();
+        try {
+            Storage ofTheCore = StorageLayer.getStorage(TenantIdentifier.BASE_TENANT, this);
+            for (TenantConfig tenant : MultitenancyHelper.getInstance(this).getAllTenants()) {
+                if (StorageLayer.getStorage(tenant.tenantIdentifier, this) != ofTheCore) {
+                    elsewhere.add(tenant.tenantIdentifier);
+                }
+            }
+        } catch (TenantOrAppNotFoundException e) {
+            // The storages were loaded for every tenant just before (see loadStorageLayer).
+            throw new QuitProgramException(e);
+        }
+        if (elsewhere.isEmpty()) {
+            return;
+        }
+        Logging.warn(this, TenantIdentifier.BASE_TENANT, "Read-only mode: " + elsewhere.size() + " app(s) and "
+                + "tenant(s) are on a database other than the one this core is configured with, at connection "
+                + "settings that are stored in the database itself: " + elsewhere + ". This core connects to each "
+                + "of them at the address stored for it, so for it to read from a replica there as well, that "
+                + "address has to be one. Its connections refuse writes wherever they go.");
     }
 
     @TestOnly

@@ -81,9 +81,10 @@ public class SigningKeysTest {
 
         assertNotNull(process.checkOrWaitForEvent(ProcessState.PROCESS_STATE.LOADING_ALL_TENANT_CONFIG));
 
+        // 1 dynamic + 1 static + 1 read-only mode key
         assertEquals(
                 SigningKeys.getInstance(new AppIdentifier(null, null), process.getProcess()).getAllKeys()
-                        .size(), 2);
+                        .size(), 3);
 
         process.kill();
         assertNotNull(process.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));

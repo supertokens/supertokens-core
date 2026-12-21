@@ -22,11 +22,17 @@ import io.supertokens.cronjobs.CronTaskTest;
 import io.supertokens.multitenancy.MultitenancyHelper;
 import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
 import io.supertokens.pluginInterface.opentelemetry.WithinOtelSpan;
+import io.supertokens.readOnlyMode.ReadOnlyMode;
+import io.supertokens.signingkeys.ReadOnlyModeSigningKey;
 import io.supertokens.storageLayer.StorageLayer;
 
 public class SyncCoreConfigWithDb extends CronTask {
 
     public static final String RESOURCE_KEY = "io.supertokens.cronjobs.syncCoreConfigWithDb.SyncCoreConfigWithDb";
+
+    // How often a core in read-only mode runs (see ReadOnlyMode.TENANT_RELOAD_INTERVAL_SECONDS): that is how it
+    // learns of an app, tenant or connection URI domain created, changed or removed while it runs.
+    public static final int READ_ONLY_MODE_INTERVAL_SECONDS = ReadOnlyMode.TENANT_RELOAD_INTERVAL_SECONDS;
 
     Main main;
 
@@ -49,7 +55,7 @@ public class SyncCoreConfigWithDb extends CronTask {
                 return interval;
             }
         }
-        return 60;
+        return ReadOnlyMode.isEnabled(main) ? READ_ONLY_MODE_INTERVAL_SECONDS : 60;
     }
 
     @Override
@@ -57,7 +63,7 @@ public class SyncCoreConfigWithDb extends CronTask {
         if (Main.isTesting) {
             return 0;
         }
-        return 60;
+        return ReadOnlyMode.isEnabled(main) ? READ_ONLY_MODE_INTERVAL_SECONDS : 60;
     }
 
     @WithinOtelSpan
@@ -68,5 +74,10 @@ public class SyncCoreConfigWithDb extends CronTask {
         // minute of the migration being applied; the refresh above short-circuits when no tenant changed, so
         // it alone would never re-verify. Free in the steady state - verified storages are a cached no-op.
         StorageLayer.retrySchemaVerification(main);
+
+        // The key of read-only mode is the one signing key that can change in the database without any core
+        // rotating it (withdrawn or replaced by hand), so a running core reads it again here, as it reads the rest
+        // of what other cores or an operator may have changed.
+        ReadOnlyModeSigningKey.readAgainWhereDue(main);
     }
 }

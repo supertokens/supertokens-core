@@ -5,6 +5,74 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [12.7.0]
+
+- Adds `read_only_mode` (default `false`): a core in this mode never writes to its database, so it can be pointed at
+  a read replica and keep sessions going while the primary database cannot take writes. It creates no schema, tenant
+  or signing key and runs one job only, the one that reads apps, tenants and their settings from the database. Its
+  storage opens connections that refuse writes, so that nothing writes by mistake either, also when such a core is
+  pointed at a primary by mistake. It serves only `POST /recipe/session/refresh` and
+  `GET /.well-known/jwks.json`, plus `/apiversion`, `/hello` and `/livez` (a backend asks a core which versions it
+  speaks before its first request to it, so one that starts during the outage has to get that answer from this core
+  too), and `GET /global-request-stats`, the request counts it keeps in memory, and answers every other API with
+  503 and a `Retry-After` header. It needs a storage plugin that supports `StorageInitMode.READ_ONLY` and a database
+  that a read-write core has set up; otherwise it refuses to start.
+- Session refresh on a core in read-only mode checks the refresh token against the session and mints a new access
+  token, and nothing else: the refresh token is returned unchanged, and rotation, theft detection, revocation and the
+  activity log are paused until traffic returns to a read-write core. While such a core serves traffic, a refresh
+  token that is current in its database can therefore be used any number of times, also one that a read-write core
+  has rotated out or revoked in the meantime and the replica has not received yet, and nothing detects or records
+  that. Route traffic back to a read-write core as soon as the primary database can take writes. The session is
+  read the way a read-write refresh reads it, so its user id is the same (for a linked login method the primary
+  user's), and the token it mints never outlives the session.
+- The access token minted in read-only mode carries a claim of its own, `stDegraded` (`{"v": 1}`), next to the
+  session payload, and lives at most `read_only_mode_access_token_validity_seconds` (default 1800). For a session
+  that uses the dynamic signing key it is signed with a key of its own, whose `kid` starts with `d-ro-`: it starts
+  with `d-` because that is how the SDKs tell an access token that was signed with a dynamic key from one signed
+  with the static key, and they ask for a refresh instead of verifying any other key id. A session that uses the
+  static key keeps that key. So it is the claim that marks the token in every case. `stDegraded` is never part of
+  the session payload: one an application gives that contains it is stored without the claim, because an SDK that
+  merges the payload of a token it holds into a new one sends that claim back without knowing it. A session whose
+  stored payload has it, from an application that used that name for a claim of its own before this version, is
+  refreshed all the same in read-only mode: the claim takes its place in the access token and the stored payload is
+  left as it is. Such an application should rename its claim.
+- What a core in read-only mode cannot confirm from its database is answered with 503 and `Retry-After`, never with
+  UNAUTHORISED, so that a replica that lags behind cannot sign users out: a session it does not have yet, a token
+  that is not the current one in its copy, an expired session (1 second); a signing key it does not have, an app,
+  tenant or connection URI domain it has not read of yet (5 seconds); a database that cannot be read (1 second); and
+  a refresh token that does not open under a host the core does not know as a connection URI domain (which every
+  request to the base domain is, as far as the core can tell). Only the anti-CSRF check, and a refresh token that
+  does not open under a domain the core knows, are answered with UNAUTHORISED as before. A caller keeps its refresh
+  token on 503 and tries again after `Retry-After`; a session that really ended keeps getting 503 until a
+  read-write core answers, which then says UNAUTHORISED.
+- A core in read-only mode learns of apps, tenants and connection URI domains that other cores create, change or
+  remove while it runs by reading its database every 5 seconds, because the notifications the other cores send each
+  other do not reach a replica. Until it has, a request for such an app or tenant is answered with 503 and
+  `Retry-After`, not as if it did not exist. Its JWKS answer for a host it does not know as a connection URI domain
+  is the base domain's until then, and such an answer, like one made before the core has its key of read-only mode,
+  is told to be cached for a minute at most: it can change without any key being rotated.
+- It refuses to start when the database it is configured with has no signing material or cannot be read. An app on a
+  database of its own does not stop it: the problem is logged, and until that database can be read, session refresh
+  for that app is answered with 503 and `Retry-After`. One database that is away must not keep the sessions of
+  every other app from refreshing. A database that cannot be read is logged once every 10 seconds at most, with the
+  number of requests it failed, and not once per request.
+- Apps and tenants can be on a database of their own, at connection settings that are stored in the database itself.
+  A core in read-only mode connects to each of them at the address stored for it, and not to the database of its own
+  configuration, which is the one that was pointed at a read replica for it. It logs at startup which apps and
+  tenants those are. Its connections refuse writes wherever they go.
+- Every core that is not in read-only mode creates one more signing key per app on an SQL storage, once, and every
+  core publishes it in its JWKS with its other keys, whether or not it is in read-only mode. It is the key a core in
+  read-only mode signs with, so verifiers have it before such a core is first used.
+  `/.well-known/jwks.json` and `/recipe/jwt/jwks` therefore return one key more than before. The cores do not rotate
+  it. Each core reads it from the database once, and then again in the job that reads the database every minute
+  (`SyncCoreConfigWithDb`), so that a key withdrawn or replaced in the database (`key_value`,
+  `read_only_mode_access_token_signing_key`) is neither published nor signed with by a running core after about a
+  minute, whichever core a verifier takes its JWKS from. Access tokens that were signed with it stop verifying when
+  they expire at the latest. After that first read, no request reads the database for this key.
+- Before a core in read-only mode serves traffic, every core that verifies access tokens and every verifier that
+  takes its JWKS from the core has to run this version: an older one does not know that key and rejects such a
+  token. Start a read-write core of this version on the database first; it creates the key.
+
 ## [12.6.0]
 
 - Core instances that share a database tell each other when an app's or tenant's configuration or the license
