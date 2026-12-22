@@ -20,6 +20,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import io.supertokens.ProcessState;
 import io.supertokens.httpRequest.HttpRequest;
+import io.supertokens.signingkeys.AccessTokenSigningKey;
 import io.supertokens.test.httpRequest.HttpRequestForTesting;
 import org.junit.AfterClass;
 import org.junit.Before;
@@ -95,22 +96,18 @@ public class JWKSPublicAPITest {
         assertEquals(keys.size(), 3); // 1 dynamic + 1 static + 1 read-only mode key
 
         long maxAge = getMaxAgeValue(responseHeaders.get("Cache-Control"));
-        assertTrue(maxAge >= 3538 && maxAge <= 3540);
+        // The dedicated standby key is published independently of the hourly dynamic-key rotation.
+        assertEquals(600, maxAge);
 
-        Thread.sleep(2000);
-
-        response = HttpRequest.sendGETRequestWithResponseHeaders(process.getProcess(), "",
+        // If normal key rotation is sooner, that deadline still wins. Move its overlap window to five
+        // minutes from creation instead of sleeping until the one-hour rotation is near.
+        AccessTokenSigningKey.getInstance(process.getProcess()).setDynamicSigningKeyOverlapMS(55 * 60 * 1000);
+        responseHeaders.clear();
+        HttpRequest.sendGETRequestWithResponseHeaders(process.getProcess(), "",
                 "http://localhost:" + HttpRequestForTesting.corePort + "/.well-known/jwks.json", null,
                 1000, 1000, null, responseHeaders);
-
-        assertEquals(response.entrySet().size(), 1);
-
-        assertTrue(response.has("keys"));
-        keys = response.get("keys").getAsJsonArray();
-        assertEquals(keys.size(), 3); // 1 dynamic + 1 static + 1 read-only mode key
-
-        long newMaxAge = getMaxAgeValue(responseHeaders.get("Cache-Control"));
-        assertTrue(maxAge - newMaxAge >= 2 && maxAge - newMaxAge <= 3);
+        long nearRotation = getMaxAgeValue(responseHeaders.get("Cache-Control"));
+        assertTrue(nearRotation > 0 && nearRotation <= 300);
 
         process.kill();
         assertNotNull(process.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));

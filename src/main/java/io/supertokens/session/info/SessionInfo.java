@@ -17,6 +17,7 @@
 package io.supertokens.session.info;
 
 import com.google.gson.JsonObject;
+import io.supertokens.session.accessToken.AccessToken.AccessTokenInfo;
 
 import javax.annotation.Nonnull;
 
@@ -41,7 +42,7 @@ public class SessionInfo {
                        @Nonnull String tenantId) {
         this.handle = handle;
         this.userId = userId;
-        this.userDataInJWT = userDataInJWT;
+        this.userDataInJWT = AccessTokenInfo.sessionPayload(userDataInJWT);
         this.tenantId = tenantId;
         this.recipeUserId = recipeUserId;
     }

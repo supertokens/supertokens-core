@@ -46,9 +46,10 @@ import static org.junit.Assert.assertTrue;
  */
 public class ReadOnlyModeSigningKeyTest extends ReadOnlyModeTestBase {
 
-    // Thirty days in milliseconds: longer than the interval after which a read-write core creates the next key.
-    private static final String AGE_THE_DYNAMIC_KEYS_BY_THIRTY_DAYS = "UPDATE session_access_token_signing_keys SET "
-            + "created_at_time = created_at_time - 2592000000";
+    // Leave an expired key alongside the valid one, as on a replica whose cleanup is behind.
+    private static final String ADD_EXPIRED_KEY = "INSERT INTO session_access_token_signing_keys "
+            + "(app_id, created_at_time, value) SELECT app_id, created_at_time - 2592000000, value "
+            + "FROM session_access_token_signing_keys";
 
     private static final String REMOVE_THE_KEY = "DELETE FROM key_value WHERE name = '"
             + ReadOnlyModeSigningKey.KEY_VALUE_NAME + "'";
@@ -107,7 +108,7 @@ public class ReadOnlyModeSigningKeyTest extends ReadOnlyModeTestBase {
     }
 
     @Test
-    public void withoutTheKeyInTheDatabaseTheUsualKeySignsAndTheTokenIsStillMarked() throws Exception {
+    public void aDynamicSessionWaitsForTheDedicatedKeyInsteadOfFallingBack() throws Exception {
         TestingProcess readWrite = startProcess();
         JsonObject session = createSession(readWrite.getProcess(), "user-l", false);
         executeSql(readWrite.getProcess(), REMOVE_THE_KEY);
@@ -118,13 +119,7 @@ public class ReadOnlyModeSigningKeyTest extends ReadOnlyModeTestBase {
 
         List<String> kids = kidsOfTheReadOnlyModeKey(readOnly.getProcess());
         assertTrue(String.valueOf(kids), kids.isEmpty());
-        JsonObject refreshed = assertOk(
-                refresh(readOnly.getProcess(), refreshTokenOf(session), null, false)).json();
-        String accessToken = accessTokenOf(refreshed);
-        assertFalse(jwtHeader(accessToken).get("kid").getAsString()
-                .startsWith(ReadOnlyModeSigningKey.KEY_ID_PREFIX));
-        // So it is the claim, and not the key, that marks a token.
-        assertTrue(jwtPayload(accessToken).has(AccessTokenInfo.DEGRADED_CLAIM));
+        assertSigningKeyNotReady(readOnly.getProcess(), session);
         stop(readOnly);
     }
 
@@ -191,14 +186,10 @@ public class ReadOnlyModeSigningKeyTest extends ReadOnlyModeTestBase {
             TestingProcess readOnly = startProcess(1);
             assertEquals(withdrawn, kidsOfTheReadOnlyModeKey(readOnly.getProcess()));
 
-            // Withdrawn: the core stops publishing it and signs with the session's usual key.
+            // Withdrawn: the core stops publishing it and refuses to sign dynamic JWTs.
             runSqlOnTheTestDatabase(REMOVE_THE_KEY);
             assertTrue(await(() -> kidsOfTheReadOnlyModeKey(readOnly.getProcess()).isEmpty()));
-            String accessTokenWithoutIt = accessTokenOf(
-                    assertOk(refresh(readOnly.getProcess(), refreshTokenOf(session), null, false)).json());
-            assertFalse(jwtHeader(accessTokenWithoutIt).get("kid").getAsString()
-                    .startsWith(ReadOnlyModeSigningKey.KEY_ID_PREFIX));
-            assertTrue(jwtPayload(accessTokenWithoutIt).has(AccessTokenInfo.DEGRADED_CLAIM));
+            assertSigningKeyNotReady(readOnly.getProcess(), session);
 
             // Replaced: a read-write core creates a new one, and the running core publishes and uses it.
             runNextProcessInReadWriteMode();
@@ -235,8 +226,16 @@ public class ReadOnlyModeSigningKeyTest extends ReadOnlyModeTestBase {
             TestingProcess readOnly = startProcess(1);
             assertEquals(replaced, kidsOfTheReadOnlyModeKey(readOnly.getProcess()));
 
+            // Simulate a verifier which cached the old JWKS right before replacement. The new key must be
+            // visible on both publishers before a standby is allowed to sign with it.
+            assertEquals("max-age=600, must-revalidate",
+                    assertOk(get(publisher.getProcess(), "/.well-known/jwks.json", null)).cacheControl);
+            ReadOnlyModeSigningKey.skipPublicationDelayForTesting(false);
             runSqlOnTheTestDatabase(REPLACE_THE_KEY);
             assertTrue(await(() -> !replaced.equals(kidsOfTheReadOnlyModeKey(readOnly.getProcess()))));
+            assertSigningKeyNotReady(readOnly.getProcess(), session);
+            assertTrue(await(() -> !replaced.equals(kidsOfTheReadOnlyModeKey(publisher.getProcess()))));
+            ReadOnlyModeSigningKey.skipPublicationDelayForTesting(true);
             String accessToken = accessTokenOf(
                     assertOk(refresh(readOnly.getProcess(), refreshTokenOf(session), null, false)).json());
             String signedWith = jwtHeader(accessToken).get("kid").getAsString();
@@ -257,6 +256,25 @@ public class ReadOnlyModeSigningKeyTest extends ReadOnlyModeTestBase {
         }
     }
 
+    private static void assertSigningKeyNotReady(Main main, JsonObject session) throws Exception {
+        Response response = refresh(main, refreshTokenOf(session), null, false);
+        assertEquals(response.body, 503, response.status);
+        assertEquals("5", response.retryAfter);
+    }
+
+    @Test
+    public void theStandbyPublishesOnlyDynamicKeysInsideTheNormalRetentionWindow() throws Exception {
+        TestingProcess primary = startProcess();
+        List<String> expected = kidsInJwks(primary.getProcess());
+        executeSql(primary.getProcess(), ADD_EXPIRED_KEY);
+        stop(primary);
+
+        runNextProcessInReadOnlyMode();
+        TestingProcess standby = startProcess();
+        assertEquals(expected, kidsInJwks(standby.getProcess()));
+        stop(standby);
+    }
+
     @Test
     public void theJwksIsNotCachedForLongWhileItsKeysCanChangeWithoutARotation() throws Exception {
         // In read-only mode the JWKS can change without any key being rotated: the host can be a connection URI
@@ -264,7 +282,7 @@ public class ReadOnlyModeSigningKeyTest extends ReadOnlyModeTestBase {
         // read-only mode. A verifier that caches the answer of before has to come back for it soon.
         TestingProcess readWrite = startProcess();
         createSession(readWrite.getProcess(), "user-n", false);
-        executeSql(readWrite.getProcess(), REMOVE_THE_KEY, AGE_THE_DYNAMIC_KEYS_BY_THIRTY_DAYS);
+        executeSql(readWrite.getProcess(), REMOVE_THE_KEY);
         stop(readWrite);
 
         runNextProcessInReadOnlyMode();

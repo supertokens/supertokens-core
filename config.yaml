@@ -93,7 +93,8 @@ core_config_version: 0
 # database, so it can be pointed at a read replica. It serves only session refresh, without rotating the refresh
 # token, and the JWKS endpoint, plus /apiversion, /hello, /livez and /global-request-stats; every other API answers
 # 503. The database schema must already exist. Use it for a separate instance that keeps sessions going while the
-# primary database cannot take writes.
+# primary database cannot take writes. Before routing refresh traffic, allow eleven minutes for a new dedicated
+# signing key to propagate and check that all verifiers have it.
 # read_only_mode:
 
 # (OPTIONAL | Default: 1800) int value. Upper limit (seconds) for how long an access token minted in read-only mode

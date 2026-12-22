@@ -65,9 +65,6 @@ public class SigningKeys extends ResourceDistributor.SingletonResource {
     // itself. The keys are then re-read from the database at most this often, which is how a read-only core picks
     // up a key that a read-write core created in the meantime.
     private static final long READ_ONLY_MODE_KEY_REFRESH_MILLIS = 60 * 1000;
-    // How long a verifier is told to cache the JWKS of a core in read-only mode at the least, when the latest key
-    // is older than the interval after which a read-write core would have created the next one.
-    private static final long READ_ONLY_MODE_MIN_CACHE_SECONDS = 600;
     private volatile long lastReadOnlyModeRefreshAt;
     private final java.util.concurrent.locks.ReentrantLock refreshLock =
             new java.util.concurrent.locks.ReentrantLock();
@@ -194,11 +191,8 @@ public class SigningKeys extends ResourceDistributor.SingletonResource {
         // if we don't have any available keys
         if (res.size() == 0) {
             if (readOnly) {
-                // The keys a read-only core keeps do not expire (see AccessTokenSigningKey), so the database had
-                // no key for this app when this core last read. It can be one a read-write core created while this
-                // core runs, which its database, a replica, had not received then: so it is read again now and
-                // then (at most every READ_ONLY_MODE_KEY_REFRESH_MILLIS, as below), and the caller is asked to
-                // retry until there is one. This core may not create one: a read-write core has to.
+                // The replica can be behind a rotation, or all its keys can have aged out. Never generate a
+                // replacement or serve an expired key. Retry the read at most once a minute.
                 if (System.currentTimeMillis() - this.lastReadOnlyModeRefreshAt >= READ_ONLY_MODE_KEY_REFRESH_MILLIS
                         && tryUpdateKeyCacheIfNotChanged(Collections.emptyList())) {
                     return getDynamicKeys();
@@ -341,14 +335,16 @@ public class SigningKeys extends ResourceDistributor.SingletonResource {
                         + config.getAccessTokenDynamicSigningKeyUpdateIntervalInMillis()
                         - AccessTokenSigningKey.getInstance(appIdentifier, main).getDynamicSigningKeyOverlapMS()
                         - System.currentTimeMillis()) / 1000;
-        if (ReadOnlyMode.isEnabled(main)) {
-            // No new key is created while this core is in read-only mode (see getDynamicKeys), so the time since
-            // the latest key says nothing about a next one: a read-write core creates it when it runs on this
-            // database again. Until then, verifiers are asked to look again every so often, and not every second.
-            // (JWKSPublicAPI says when the answer may not be cached even that long.)
-            return Math.max(timeLeftForNewKeyCreation, READ_ONLY_MODE_MIN_CACHE_SECONDS);
+        // The dedicated key can be replaced independently of the dynamic-key rotation schedule. Bound every
+        // publisher, including read-write cores and answers sent before the dedicated key has been created.
+        long cacheSeconds = ReadOnlyModeSigningKey.JWKS_MAX_AGE_SECONDS;
+        if (!ReadOnlyMode.isEnabled(main) || timeLeftForNewKeyCreation > 0) {
+            cacheSeconds = Math.min(cacheSeconds, timeLeftForNewKeyCreation);
+        } else {
+            // When rotation is overdue this core can only poll for its replacement.
+            cacheSeconds = READ_ONLY_MODE_KEY_REFRESH_MILLIS / 1000;
         }
-        return Math.max(timeLeftForNewKeyCreation, 1); // minimum 1 second of cache
+        return Math.max(cacheSeconds, 1);
     }
 
     public long getDynamicSigningKeyExpiryTime()

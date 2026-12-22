@@ -23,6 +23,7 @@ import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoun
 import org.jetbrains.annotations.TestOnly;
 
 import javax.annotation.Nonnull;
+import javax.annotation.Nullable;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -48,6 +49,12 @@ public class ResourceDistributor {
     @TestOnly
     public static TenantIdentifier getAppForTesting() {
         return appUsedForTesting;
+    }
+
+    // A cache-only lookup must not fall back to the base domain or initialise a missing resource.
+    @Nullable
+    public SingletonResource getExactResource(AppIdentifier appIdentifier, @Nonnull String key) {
+        return resources.get(new KeyClass(appIdentifier, key));
     }
 
     public SingletonResource getResource(AppIdentifier appIdentifier, @Nonnull String key)

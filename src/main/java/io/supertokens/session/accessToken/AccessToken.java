@@ -284,8 +284,8 @@ public class AccessToken {
     // Only read-only mode passes one (its own key, see ReadOnlyModeSigningKey); every other mint passes null. It
     // applies to the JWT token formats only (CDI >= 2.21): the two oldest formats keep their usual key.
     //
-    // mintedInReadOnlyMode: whether the token carries the degraded claim (see AccessTokenInfo.DEGRADED_CLAIM). Only
-    // read-only mode passes true.
+    // degradedSession: whether the token carries the degraded claim (see AccessTokenInfo.DEGRADED_CLAIM). It survives
+    // verification and regeneration; only a fresh read-write refresh upgrades a degraded session.
     public static TokenInfo createNewAccessToken(TenantIdentifier tenantIdentifier, @Nonnull Main main,
                                                  @Nonnull String sessionHandle,
                                                  @Nonnull String recipeUserId, @Nonnull String primaryUserId,
@@ -296,7 +296,7 @@ public class AccessToken {
                                                  boolean applyValidityJitter,
                                                  @Nullable Long accessTokenValidityOverride,
                                                  @Nullable JWTSigningKeyInfo signingKey,
-                                                 boolean mintedInReadOnlyMode)
+                                                 boolean degradedSession)
             throws StorageQueryException, StorageTransactionLogicException, InvalidKeyException,
             NoSuchAlgorithmException, TenantOrAppNotFoundException, InvalidKeySpecException, SignatureException,
             AccessTokenPayloadError, UnsupportedJWTSigningAlgorithmException {
@@ -322,7 +322,7 @@ public class AccessToken {
         AccessTokenInfo accessToken = new AccessTokenInfo(sessionHandle, recipeUserId, primaryUserId, refreshTokenHash1,
                 expires,
                 parentRefreshTokenHash1, userData, antiCsrfToken, now, version, tenantIdentifier,
-                mintedInReadOnlyMode);
+                degradedSession);
 
         JWTSigningKeyInfo keyToUse;
         if (signingKey != null && version != VERSION.V1 && version != VERSION.V2) {
@@ -491,7 +491,7 @@ public class AccessToken {
         public static final String DEGRADED_CLAIM = "stDegraded";
         private static final int DEGRADED_CLAIM_VERSION = 1;
 
-        // null for every access token but the ones minted in read-only mode.
+        // A degraded session stays marked through promotion and regeneration until a read-write refresh.
         @Nullable
         private final JsonObject degraded;
 
@@ -508,7 +508,7 @@ public class AccessToken {
                         @Nonnull String refreshTokenHash1,
                         long expiryTime, @Nullable String parentRefreshTokenHash1, @Nonnull JsonObject userData,
                         @Nullable String antiCsrfToken, long timeCreated, @Nonnull VERSION version,
-                        TenantIdentifier tenantIdentifier, boolean mintedInReadOnlyMode) {
+                        TenantIdentifier tenantIdentifier, boolean degradedSession) {
             this.sessionHandle = sessionHandle;
             this.recipeUserId = recipeUserId;
             this.primaryUserId = primaryUserId;
@@ -520,7 +520,7 @@ public class AccessToken {
                 this.expiryTime = expiryTime - (expiryTime % 1000);
             }
             this.parentRefreshTokenHash1 = parentRefreshTokenHash1;
-            this.userData = userData;
+            this.userData = sessionPayload(userData);
             this.antiCsrfToken = antiCsrfToken;
             if (version == VERSION.V2 || version == VERSION.V1) {
                 this.timeCreated = timeCreated;
@@ -530,10 +530,10 @@ public class AccessToken {
             }
             this.version = version;
             this.tenantIdentifier = tenantIdentifier;
-            this.degraded = mintedInReadOnlyMode ? degradedClaim() : null;
+            this.degraded = degradedSession ? degradedClaim() : null;
         }
 
-        // Whether a core in read-only mode minted this access token (see DEGRADED_CLAIM).
+        // Whether this token still represents a degraded session (see DEGRADED_CLAIM).
         public boolean isDegraded() {
             return this.degraded != null;
         }
@@ -548,10 +548,20 @@ public class AccessToken {
         // Takes the degraded claim out of a session payload an application gave, if it has one. An SDK that merges
         // the payload of the access token it holds into a new one (to update the session payload, or to regenerate
         // the token) sends every claim of that token back, this one included: it does not know it. The claim is
-        // dropped instead of refused, so that such a request goes through after read-only mode; a token minted by
-        // a core that is not in read-only mode does not carry it anyway.
+        // dropped instead of refused. A regenerated token gets its marker from the input token, not the payload.
         public static void withoutDegradedClaim(JsonObject sessionPayload) {
             sessionPayload.remove(DEGRADED_CLAIM);
+        }
+
+        // A session from before the upgrade may still have this name in its stored application payload.
+        // Compare and mint from the same view, without modifying the row or copying ordinary payloads.
+        public static JsonObject sessionPayload(JsonObject stored) {
+            if (!stored.has(DEGRADED_CLAIM)) {
+                return stored;
+            }
+            JsonObject payload = stored.deepCopy();
+            withoutDegradedClaim(payload);
+            return payload;
         }
 
         static AccessTokenInfo fromJSON(AppIdentifier appIdentifier, JsonObject payload, VERSION version)

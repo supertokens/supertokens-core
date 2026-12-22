@@ -357,8 +357,17 @@ public class ReadOnlyModeRefreshTest extends ReadOnlyModeTestBase {
         runNextProcessInReadWriteMode();
         TestingProcess backToReadWrite = startProcess();
         var readWriteAgain = backToReadWrite.getProcess();
-        JsonObject verified = assertOk(verify(readWriteAgain, accessToken, null, false, true)).json();
+        // Keep the modern verifier covered too: it checks lineage without promoting the child.
+        assertEquals("OK", assertOk(verify(readWriteAgain, accessToken, null, false, true)).json()
+                .get("status").getAsString());
+        JsonObject verified = assertOk(verify(readWriteAgain, accessToken, null, false, true,
+                CDI_OF_AN_OLDER_VERSION)).json();
         assertEquals("OK", verified.get("status").getAsString());
+        JsonObject promoted = jwtPayload(accessTokenOf(verified));
+        assertTrue(promoted.get("parentRefreshTokenHash1").isJsonNull());
+        assertEquals(jwtPayload(accessToken).get("exp"), promoted.get("exp"));
+        assertEquals(jwtPayload(accessToken).get(AccessTokenInfo.DEGRADED_CLAIM),
+                promoted.get(AccessTokenInfo.DEGRADED_CLAIM));
         JsonObject rotated = assertOk(post(readWriteAgain, "/recipe/session/refresh",
                 refreshBody(child, null, false, true), CDI_OF_AN_OLDER_VERSION)).json();
         assertEquals("OK", rotated.get("status").getAsString());
@@ -547,7 +556,10 @@ public class ReadOnlyModeRefreshTest extends ReadOnlyModeTestBase {
         assertEquals("OK", regenerated.get("status").getAsString());
         JsonObject payloadOfTheNewToken = jwtPayload(accessTokenOf(regenerated));
         assertEquals("true", payloadOfTheNewToken.get("mergedAfterwards").getAsString());
-        assertFalse(payloadOfTheNewToken.has(AccessTokenInfo.DEGRADED_CLAIM));
+        // Regeneration updates the payload but, unlike a read-write refresh, does not rotate the refresh token.
+        assertEquals(degradedPayload.get("exp"), payloadOfTheNewToken.get("exp"));
+        assertEquals(degradedPayload.get(AccessTokenInfo.DEGRADED_CLAIM),
+                payloadOfTheNewToken.get(AccessTokenInfo.DEGRADED_CLAIM));
         JsonObject stored = Session.getSession(ResourceDistributor.getAppForTesting(),
                 StorageLayer.getStorage(ResourceDistributor.getAppForTesting(), readWriteAgain), handle).userDataInJWT;
         assertTrue(String.valueOf(stored), stored.has("mergedAfterwards"));
@@ -600,6 +612,12 @@ public class ReadOnlyModeRefreshTest extends ReadOnlyModeTestBase {
         JsonObject rotated = assertOk(
                 refresh(afterwards.getProcess(), refreshTokenOf(session), null, false)).json();
         assertNotEquals(refreshTokenOf(session), refreshTokenOf(rotated));
+        assertFalse(jwtPayload(accessTokenOf(rotated)).has(AccessTokenInfo.DEGRADED_CLAIM));
+        assertFalse(rotated.getAsJsonObject("session").getAsJsonObject("userDataInJWT")
+                .has(AccessTokenInfo.DEGRADED_CLAIM));
+        JsonObject verified = assertOk(verify(afterwards.getProcess(), accessTokenOf(rotated), null, false, true))
+                .json();
+        assertFalse(verified.get("payloadUpdateAvailable").getAsBoolean());
         stop(afterwards);
     }
 

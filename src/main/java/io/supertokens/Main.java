@@ -458,10 +458,10 @@ public class Main {
             }
             try {
                 if (ReadOnlyModeSigningKey.getInstance(app, this).get() == null) {
-                    // Not required to refresh: the usual key is used, and the database is looked at again later.
+                    // Static sessions can still refresh. The periodic reload will pick up a missing key.
                     Logging.warn(this, app.getAsPublicTenantIdentifier(),
                             "Read-only mode: this database has no read-only mode signing key for this app, so the "
-                                    + "access tokens this core mints are signed with the session's usual key. A "
+                                    + "dynamic JWT refreshes get 503 until the key has been published. A "
                                     + "core that is not in read-only mode creates that key when it starts on this "
                                     + "database.");
                 }

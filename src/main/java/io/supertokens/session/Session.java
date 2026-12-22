@@ -447,7 +447,8 @@ public class Session {
         TokenInfo newAccessToken = AccessToken.createNewAccessToken(tenantIdentifier, main,
                 accessToken.sessionHandle, accessToken.recipeUserId, accessToken.primaryUserId,
                 accessToken.refreshTokenHash1, accessToken.parentRefreshTokenHash1, newJWTUserPayload,
-                accessToken.antiCsrfToken, accessToken.expiryTime, accessToken.version, sessionInfo.useStaticKey);
+                accessToken.antiCsrfToken, accessToken.expiryTime, accessToken.version, sessionInfo.useStaticKey,
+                false, null, null, accessToken.isDegraded());
 
         return new SessionInformationHolder(
                 new SessionInfo(accessToken.sessionHandle, accessToken.primaryUserId, accessToken.recipeUserId,
@@ -497,7 +498,8 @@ public class Session {
                 accessToken.sessionHandle,
                 accessToken.recipeUserId, accessToken.primaryUserId,
                 accessToken.refreshTokenHash1, accessToken.parentRefreshTokenHash1, newJWTUserPayload,
-                accessToken.antiCsrfToken, accessToken.expiryTime, accessToken.version, sessionInfo.useStaticKey);
+                accessToken.antiCsrfToken, accessToken.expiryTime, accessToken.version, sessionInfo.useStaticKey,
+                false, null, null, accessToken.isDegraded());
 
         return new SessionInformationHolder(
                 new SessionInfo(accessToken.sessionHandle, accessToken.primaryUserId, accessToken.recipeUserId,
@@ -575,6 +577,8 @@ public class Session {
             }
         }
 
+        boolean payloadChanged = sessionInfoForBlacklisting != null && !accessToken.userData.equals(
+                AccessTokenInfo.sessionPayload(sessionInfoForBlacklisting.userDataInJWT));
         if (cdiVersion.greaterThanOrEqualTo(SemVer.v5_6)) {
             // ===== CDI >= 5.6: stateless verification (PLAN-002 unit 6, decisions 5-6). No DB write and no
             // token mint on any path; rotation now happens exclusively at refresh (unit 5). The
@@ -606,7 +610,7 @@ public class Session {
                 }
                 // H3: report payload staleness as a read-only flag (computed from data already fetched); the
                 // implicit verify-time token swap is gone. No token is minted here.
-                payloadUpdateAvailable = !accessToken.userData.equals(sessionInfoForBlacklisting.userDataInJWT);
+                payloadUpdateAvailable = payloadChanged;
             }
             return new SessionInformationHolder(
                     new SessionInfo(accessToken.sessionHandle, accessToken.primaryUserId, accessToken.recipeUserId,
@@ -614,9 +618,7 @@ public class Session {
                     null, null, null, null, payloadUpdateAvailable);
         }
 
-        boolean JWTPayloadNeedsUpdating = sessionInfoForBlacklisting != null
-                && !accessToken.userData.equals(sessionInfoForBlacklisting.userDataInJWT);
-        if (accessToken.parentRefreshTokenHash1 == null && !JWTPayloadNeedsUpdating) {
+        if (accessToken.parentRefreshTokenHash1 == null && !payloadChanged) {
             // this means that the refresh token associated with this access token is
             // already the parent - and JWT payload doesn't need to be updated.
             return new SessionInformationHolder(
@@ -649,7 +651,7 @@ public class Session {
                                 .equals(Utils.hashSHA256(accessToken.parentRefreshTokenHash1));
                         if (promote
                                 || sessionInfo.refreshTokenHash2.equals(Utils.hashSHA256(accessToken.refreshTokenHash1))
-                                || JWTPayloadNeedsUpdating) {
+                                || payloadChanged) {
                             if (promote) {
                                 // Dual-write invariant (PLAN-002 decision 10): a write that changes
                                 // refresh_token_hash_2 also records the retired hash as prev and the rotation
@@ -663,21 +665,8 @@ public class Session {
                             }
                             sessionStorage.commitTransaction(con);
 
-                            TokenInfo newAccessToken;
-                            if (AccessToken.getAccessTokenVersion(accessToken) == AccessToken.VERSION.V1) {
-                                newAccessToken = AccessToken.createNewAccessTokenV1(tenantIdentifier,
-                                        main,
-                                        accessToken.sessionHandle,
-                                        accessToken.recipeUserId, accessToken.refreshTokenHash1, null,
-                                        sessionInfo.userDataInJWT, accessToken.antiCsrfToken);
-                            } else {
-                                newAccessToken = AccessToken.createNewAccessToken(tenantIdentifier, main,
-                                        accessToken.sessionHandle,
-                                        accessToken.recipeUserId, accessToken.primaryUserId,
-                                        accessToken.refreshTokenHash1, null,
-                                        sessionInfo.userDataInJWT, accessToken.antiCsrfToken, null, accessToken.version,
-                                        sessionInfo.useStaticKey);
-                            }
+                            TokenInfo newAccessToken = remintAfterVerification(tenantIdentifier, main,
+                                    accessToken, sessionInfo.userDataInJWT, sessionInfo.useStaticKey);
 
                             return new SessionInformationHolder(
                                     new SessionInfo(accessToken.sessionHandle, accessToken.primaryUserId,
@@ -731,7 +720,7 @@ public class Session {
                     boolean promote = accessToken.parentRefreshTokenHash1 != null && sessionInfo.refreshTokenHash2
                             .equals(Utils.hashSHA256(accessToken.parentRefreshTokenHash1));
                     if (promote || sessionInfo.refreshTokenHash2.equals(Utils.hashSHA256(accessToken.refreshTokenHash1))
-                            || JWTPayloadNeedsUpdating) {
+                            || payloadChanged) {
                         if (promote) {
                             boolean success = sessionStorage.updateSessionInfo_Transaction(accessToken.sessionHandle,
                                     Utils.hashSHA256(accessToken.refreshTokenHash1),
@@ -743,20 +732,8 @@ public class Session {
                             }
                         }
 
-                        TokenInfo newAccessToken;
-                        if (accessToken.version == AccessToken.VERSION.V1) {
-                            newAccessToken = AccessToken.createNewAccessTokenV1(tenantIdentifier, main,
-                                    accessToken.sessionHandle,
-                                    accessToken.recipeUserId, accessToken.refreshTokenHash1, null,
-                                    sessionInfo.userDataInJWT,
-                                    accessToken.antiCsrfToken);
-                        } else {
-                            newAccessToken = AccessToken.createNewAccessToken(tenantIdentifier, main,
-                                    accessToken.sessionHandle,
-                                    accessToken.recipeUserId, accessToken.primaryUserId, accessToken.refreshTokenHash1,
-                                    null, sessionInfo.userDataInJWT,
-                                    accessToken.antiCsrfToken, null, accessToken.version, sessionInfo.useStaticKey);
-                        }
+                        TokenInfo newAccessToken = remintAfterVerification(tenantIdentifier, main,
+                                accessToken, sessionInfo.userDataInJWT, sessionInfo.useStaticKey);
 
                         return new SessionInformationHolder(
                                 new SessionInfo(accessToken.sessionHandle, accessToken.primaryUserId,
@@ -781,6 +758,23 @@ public class Session {
         } else {
             throw new UnsupportedOperationException("");
         }
+    }
+
+    // Before CDI 5.6, verification can promote a child refresh token or update the payload. Neither is a
+    // refresh: a degraded access token must keep its original expiry and marker, even on a read-write core.
+    private static TokenInfo remintAfterVerification(TenantIdentifier tenant, Main main, AccessTokenInfo token,
+                                                     JsonObject payload, boolean useStaticKey)
+            throws StorageQueryException, StorageTransactionLogicException, InvalidKeyException,
+            NoSuchAlgorithmException, InvalidKeySpecException, SignatureException, TenantOrAppNotFoundException,
+            AccessTokenPayloadError, UnsupportedJWTSigningAlgorithmException {
+        if (token.version == AccessToken.VERSION.V1 && !token.isDegraded()) {
+            return AccessToken.createNewAccessTokenV1(tenant, main, token.sessionHandle, token.recipeUserId,
+                    token.refreshTokenHash1, null, payload, token.antiCsrfToken);
+        }
+        return AccessToken.createNewAccessToken(tenant, main, token.sessionHandle, token.recipeUserId,
+                token.primaryUserId, token.refreshTokenHash1, null, payload, token.antiCsrfToken,
+                token.isDegraded() ? token.expiryTime : null, token.version, useStaticKey, false, null, null,
+                token.isDegraded());
     }
 
     @TestOnly
@@ -963,7 +957,7 @@ public class Session {
     //
     // The access token carries the degraded claim (AccessTokenInfo.DEGRADED_CLAIM), next to the session payload
     // and not inside it. A session that uses the dynamic signing key gets the key of read-only mode
-    // (ReadOnlyModeSigningKey) when the database has it, and else its usual key; a session that uses the static
+    // (ReadOnlyModeSigningKey) once published, otherwise a retry. A session that uses the static
     // key keeps that key, because an SDK refuses an access token of such a session that was signed with any other
     // key. So it is the claim that marks the token, in every case, and not the key.
     private static SessionInformationHolder refreshSessionReadOnly(
@@ -1017,23 +1011,13 @@ public class Session {
                         ? refreshTokenInfo.antiCsrfToken
                         : UUID.randomUUID().toString();
             }
-            // A session that uses the dynamic signing key gets the key of read-only mode, when the database has
-            // it. A session that uses the static key keeps that key, and so do the two oldest access token
-            // formats, which are not JWTs (see AccessToken.createNewAccessToken).
+            // Static sessions and the two oldest formats keep their usual keys. For dynamic JWTs the
+            // dedicated key must be published before use: never fall back to a replica's old dynamic key.
             boolean getsTheKeyOfReadOnlyMode = !useStaticKey && accessTokenVersion != AccessToken.VERSION.V1
                     && accessTokenVersion != AccessToken.VERSION.V2;
             JWTSigningKeyInfo keyOfReadOnlyMode = getsTheKeyOfReadOnlyMode
-                    ? ReadOnlyModeSigningKey.getInstance(tenantIdentifier.toAppIdentifier(), main).get()
+                    ? ReadOnlyModeSigningKey.getInstance(tenantIdentifier.toAppIdentifier(), main).getForSigning()
                     : null;
-            JsonObject userDataInJWT = sessionInfo.userDataInJWT;
-            if (userDataInJWT.has(AccessTokenInfo.DEGRADED_CLAIM)) {
-                // The stored payload has a claim of the mark's name. No core of this version stores one (see
-                // AccessTokenInfo.withoutDegradedClaim), so an application gave it before the upgrade. The mark
-                // takes its place in the token, and the stored payload stays as it is, like everything else: the
-                // session is not signed out for a name that happened to be taken.
-                userDataInJWT = userDataInJWT.deepCopy();
-                AccessTokenInfo.withoutDegradedClaim(userDataInJWT);
-            }
             TokenInfo accessToken = AccessToken.createNewAccessToken(tenantIdentifier, main,
                     refreshTokenInfo.sessionHandle, sessionInfo.recipeUserId, sessionInfo.userId,
                     Utils.hashSHA256(refreshToken),
@@ -1041,13 +1025,9 @@ public class Session {
                     // access token of a read-write core says of a current refresh token (that it is its own, with
                     // no parent) or of a child of the current one (its parent, as the token names it).
                     isTheCurrentOne ? null : refreshTokenInfo.parentRefreshTokenHash1,
-                    userDataInJWT, antiCsrfToken, null, accessTokenVersion, useStaticKey,
-                    // No jitter: the validity below is a cap, and the token lives exactly as long as it says.
-                    false,
-                    readOnlyModeAccessTokenValidity(tenantIdentifier, main, accessTokenValidity, sessionInfo.expiry),
-                    keyOfReadOnlyMode,
-                    // The degraded claim (see AccessTokenInfo.DEGRADED_CLAIM).
-                    true);
+                    sessionInfo.userDataInJWT, antiCsrfToken,
+                    readOnlyModeAccessTokenExpiry(tenantIdentifier, main, accessTokenValidity, sessionInfo.expiry),
+                    accessTokenVersion, useStaticKey, false, null, keyOfReadOnlyMode, true);
 
             TokenInfo unchangedRefreshToken = new TokenInfo(refreshToken, sessionInfo.expiry,
                     sessionInfo.timeCreated);
@@ -1068,7 +1048,7 @@ public class Session {
     // for longer than the session's own validity or than the validity the caller asked for, and never past the
     // session's expiry. The session is not extended here, as a refresh on a read-write core extends it, so an
     // access token that outlived it would be valid after the session ended.
-    private static long readOnlyModeAccessTokenValidity(TenantIdentifier tenantIdentifier, Main main,
+    private static long readOnlyModeAccessTokenExpiry(TenantIdentifier tenantIdentifier, Main main,
                                                         @Nullable Long accessTokenValidity, long sessionExpiry)
             throws TenantOrAppNotFoundException {
         long validity = Config.getConfig(tenantIdentifier, main).getAccessTokenValidityInMillis();
@@ -1076,12 +1056,14 @@ public class Session {
             validity = Math.min(validity, accessTokenValidity);
         }
         validity = Math.min(validity, Config.getBaseConfig(main).getReadOnlyModeAccessTokenValidityInMillis());
-        validity = Math.min(validity, sessionExpiry - System.currentTimeMillis());
-        if (validity <= 0) {
+        // Pass an absolute expiry to the mint. Adding a relative duration to a second clock reading there
+        // could put expiry past the session boundary if this thread was descheduled between the two calls.
+        long now = System.currentTimeMillis();
+        if (sessionExpiry <= now) {
             // The session ended between the read above and now.
             throw new ReadOnlyModeException(READ_ONLY_MODE_SESSION_UNKNOWN);
         }
-        return validity;
+        return Math.min(now + validity, sessionExpiry);
     }
 
     // One warning per process, with the first refresh it serves in read-only mode, so that the mode is visible in

@@ -191,7 +191,9 @@ public class CoreConfig {
                     + "read replica. It serves only session refresh, without rotating the refresh token, and the JWKS "
                     + "endpoint, plus /apiversion, /hello, /livez and /global-request-stats; every other API answers "
                     + "503. The database schema must already exist. Use it for a separate instance that keeps "
-                    + "sessions going while the primary database cannot take writes. (Default: false)")
+                    + "sessions going while the primary database cannot take writes. Before routing refresh traffic, "
+                    + "allow eleven minutes for a new dedicated signing key to propagate and check that all "
+                    + "verifiers have it. (Default: false)")
     private boolean read_only_mode = false;
 
     @EnvName("READ_ONLY_MODE_ACCESS_TOKEN_VALIDITY_SECONDS")

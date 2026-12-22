@@ -18,6 +18,7 @@ package io.supertokens.signingkeys;
 
 import io.supertokens.Main;
 import io.supertokens.ResourceDistributor;
+import io.supertokens.exceptions.ReadOnlyModeException;
 import io.supertokens.pluginInterface.KeyValueInfo;
 import io.supertokens.pluginInterface.STORAGE_TYPE;
 import io.supertokens.pluginInterface.Storage;
@@ -51,7 +52,7 @@ import java.util.Map;
  * has none, once per app on an SQL storage, and every core publishes it in JWKS with its other keys, whether or
  * not it is in read-only mode: verifiers have the key long before a read-only core is first used, and it does not
  * matter which core they take their JWKS from. A read-only core only ever reads the key: when the database has
- * none, it signs with the session's usual key instead. Either way the token's {@code stDegraded} claim marks it.
+ * none, a dynamic JWT refresh gets 503 rather than a token a verifier might not accept.
  *
  * <p>The key is stored as one entry in the app's public tenant and is never rotated by the cores. Each core reads
  * it from the database once, and then again from time to time in the job that reads the database for such things
@@ -73,6 +74,18 @@ public class ReadOnlyModeSigningKey extends ResourceDistributor.SingletonResourc
     // How long a core in read-only mode goes between two reads of the database for the key. That is how long it
     // keeps signing with a key that was withdrawn or replaced in the database, and publishing one that was.
     private static final long READ_AGAIN_AFTER_MILLIS = 60 * 1000;
+
+    // Every publisher needs a polling interval to pick up a new key, then every verifier needs one JWKS
+    // lifetime. Measure from the stored creation time, not process start: restarting a standby must neither
+    // skip the wait for a replacement nor postpone use of an already published key.
+    static final long JWKS_MAX_AGE_SECONDS = 600;
+    private static final long PUBLICATION_DELAY_MILLIS = READ_AGAIN_AFTER_MILLIS + JWKS_MAX_AGE_SECONDS * 1000;
+    private static volatile long publicationDelayMillis = PUBLICATION_DELAY_MILLIS;
+
+    @TestOnly
+    public static void skipPublicationDelayForTesting(boolean skip) {
+        publicationDelayMillis = skip ? 0 : PUBLICATION_DELAY_MILLIS;
+    }
 
     // READ_AGAIN_AFTER_MILLIS, for a test that must not wait a minute for it.
     private static volatile long readAgainAfterMillis = READ_AGAIN_AFTER_MILLIS;
@@ -102,7 +115,6 @@ public class ReadOnlyModeSigningKey extends ResourceDistributor.SingletonResourc
             this.get();
         } catch (StorageQueryException | StorageTransactionLogicException | TenantOrAppNotFoundException e) {
             if (ReadOnlyMode.isEnabled(main)) {
-                // Only a core in read-only mode reads here, and it has nothing to fall back to but the usual key.
                 // A request asks for the key again (see get), and gets the same answer as for anything else this
                 // core cannot read from its database.
                 Logging.error(main, appIdentifier.getAsPublicTenantIdentifier(),
@@ -203,6 +215,18 @@ public class ReadOnlyModeSigningKey extends ResourceDistributor.SingletonResourc
         }
     }
 
+    // Publication (get) is immediate. Signing is deliberately separate: a verifier can still have the previous
+    // JWKS even when this core and its replica already have the replacement.
+    public JWTSigningKeyInfo getForSigning()
+            throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException {
+        JWTSigningKeyInfo current = get();
+        if (current == null || System.currentTimeMillis() - current.createdAtTime < publicationDelayMillis) {
+            throw new ReadOnlyModeException("Read-only mode: the access token signing key is not ready yet.",
+                    ReadOnlyMode.RETRY_AFTER_NOT_READ_YET_SECONDS);
+        }
+        return current;
+    }
+
     // See readAgainWhereDue(Main). A resource whose app's storage was still initialising when it was made reads or
     // creates the key here once that is over, so that it does not depend on a request for it.
     void readAgainWhereDue() {
@@ -241,8 +265,7 @@ public class ReadOnlyModeSigningKey extends ResourceDistributor.SingletonResourc
     @Nullable
     public static JWTSigningKeyInfo getCached(AppIdentifier appIdentifier, Main main) {
         ResourceDistributor.SingletonResource resource = main.getResourceDistributor()
-                .getAllResourcesWithResourceKey(RESOURCE_KEY)
-                .get(new ResourceDistributor.KeyClass(appIdentifier, RESOURCE_KEY));
+                .getExactResource(appIdentifier, RESOURCE_KEY);
         return resource == null ? null : ((ReadOnlyModeSigningKey) resource).key;
     }
 

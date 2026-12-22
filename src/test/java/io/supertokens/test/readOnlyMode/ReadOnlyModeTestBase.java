@@ -34,6 +34,7 @@ import io.supertokens.pluginInterface.exceptions.StorageQueryException;
 import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
 import io.supertokens.pluginInterface.session.SessionStorage;
 import io.supertokens.pluginInterface.sqlStorage.SQLStorage;
+import io.supertokens.signingkeys.ReadOnlyModeSigningKey;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.test.DatabaseTestHelper;
 import io.supertokens.test.TestingProcessManager;
@@ -121,6 +122,8 @@ abstract class ReadOnlyModeTestBase {
     @Before
     public void beforeEach() {
         Utils.reset();
+        // Normally the read-write core has published its key long before a standby takes traffic.
+        ReadOnlyModeSigningKey.skipPublicationDelayForTesting(true);
     }
 
     @AfterClass
@@ -137,6 +140,7 @@ abstract class ReadOnlyModeTestBase {
 
     @After
     public void afterEach() throws Exception {
+        ReadOnlyModeSigningKey.skipPublicationDelayForTesting(false);
         for (TestingProcess process : RUNNING) {
             try {
                 process.kill(false);
@@ -401,6 +405,11 @@ abstract class ReadOnlyModeTestBase {
     // payload with the session's.
     static Response verify(Main main, String accessToken, String antiCsrfToken, boolean doAntiCsrfCheck,
                            boolean checkDatabase) throws IOException {
+        return verify(main, accessToken, antiCsrfToken, doAntiCsrfCheck, checkDatabase, CDI);
+    }
+
+    static Response verify(Main main, String accessToken, String antiCsrfToken, boolean doAntiCsrfCheck,
+                           boolean checkDatabase, SemVer version) throws IOException {
         JsonObject request = new JsonObject();
         request.addProperty("accessToken", accessToken);
         if (antiCsrfToken != null) {
@@ -409,7 +418,7 @@ abstract class ReadOnlyModeTestBase {
         request.addProperty("doAntiCsrfCheck", doAntiCsrfCheck);
         request.addProperty("enableAntiCsrf", doAntiCsrfCheck);
         request.addProperty("checkDatabase", checkDatabase);
-        return post(main, "/recipe/session/verify", request, CDI);
+        return post(main, "/recipe/session/verify", request, version);
     }
 
     // A copy of the token whose encrypted part no longer decrypts.

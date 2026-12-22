@@ -35,7 +35,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   merges the payload of a token it holds into a new one sends that claim back without knowing it. A session whose
   stored payload has it, from an application that used that name for a claim of its own before this version, is
   refreshed all the same in read-only mode: the claim takes its place in the access token and the stored payload is
-  left as it is. Such an application should rename its claim.
+  left as it is. Such an application should rename its claim. Verification and payload regeneration keep the
+  degraded marker and expiry. Only a fresh read-write refresh upgrades a degraded session.
 - What a core in read-only mode cannot confirm from its database is answered with 503 and `Retry-After`, never with
   UNAUTHORISED, so that a replica that lags behind cannot sign users out: a session it does not have yet, a token
   that is not the current one in its copy, an expired session (1 second); a signing key it does not have, an app,
@@ -44,13 +45,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   request to the base domain is, as far as the core can tell). Only the anti-CSRF check, and a refresh token that
   does not open under a domain the core knows, are answered with UNAUTHORISED as before. A caller keeps its refresh
   token on 503 and tries again after `Retry-After`; a session that really ended keeps getting 503 until a
-  read-write core answers, which then says UNAUTHORISED.
+  read-write core answers, which then says UNAUTHORISED. These responses are for authenticated callers. An
+  API key the core cannot validate (including one for an app that has not replicated yet) still gets HTTP 401
+  `Invalid API key`. This is a backend credential error, not a session rejection; do not clear client credentials.
 - A core in read-only mode learns of apps, tenants and connection URI domains that other cores create, change or
   remove while it runs by reading its database every 5 seconds, because the notifications the other cores send each
   other do not reach a replica. Until it has, a request for such an app or tenant is answered with 503 and
   `Retry-After`, not as if it did not exist. Its JWKS answer for a host it does not know as a connection URI domain
   is the base domain's until then, and such an answer, like one made before the core has its key of read-only mode,
-  is told to be cached for a minute at most: it can change without any key being rotated.
+  is told to be cached for a minute at most: it can change without any key being rotated. A standby publishes
+  dynamic keys for the normal retention window only (rotation interval plus twice the access-token lifetime).
 - It refuses to start when the database it is configured with has no signing material or cannot be read. An app on a
   database of its own does not stop it: the problem is logged, and until that database can be read, session refresh
   for that app is answered with 503 and `Retry-After`. One database that is away must not keep the sessions of
@@ -71,7 +75,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   they expire at the latest. After that first read, no request reads the database for this key.
 - Before a core in read-only mode serves traffic, every core that verifies access tokens and every verifier that
   takes its JWKS from the core has to run this version: an older one does not know that key and rejects such a
-  token. Start a read-write core of this version on the database first; it creates the key.
+  token. Start a read-write core of this version on the database first; it creates the key. All cores cap the
+  public JWKS cache lifetime at ten minutes. A dynamic JWT refresh in read-only mode returns 503 with
+  `Retry-After` if the dedicated key is absent or less than eleven minutes old (one publisher polling interval
+  plus one JWKS cache lifetime). Static sessions and legacy formats still use their usual keys. Before routing
+  traffic, confirm every verifier has the new key: older caches and lagging replicas can take longer. For a
+  planned replacement, drain the standby and let outstanding degraded tokens expire first. Use a fresh creation
+  timestamp for the replacement. Removing a key from the database cannot evict a verifier's cached copy.
+- Size the standby for a stalled database, not just normal traffic. Leave room in `max_server_pool_size` for
+  health and JWKS requests. For a single connection URI domain, `max_concurrent_requests_per_cud` below that
+  pool size with `concurrency_cap_reserved_pool_percent: 100` rejects excess refreshes with 429 and `Retry-After`
+  before they queue for storage. The database timeout alone does not bound time in the HTTP queue.
 
 ## [12.6.0]
 

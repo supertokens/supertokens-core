@@ -51,9 +51,6 @@ import io.supertokens.auditlog.UnauditedTransaction;
 
 public class AccessTokenSigningKey extends ResourceDistributor.SingletonResource {
     private static final String ACCESS_TOKEN_SIGNING_ALGO = "RS256";
-    // The validity given to a key that a read-only core keeps regardless of its age (see
-    // getOrCreateAndGetSigningKeys). Added to the key's creation time, so it must leave room for it.
-    private static final long DOES_NOT_EXPIRE = Long.MAX_VALUE / 2;
     // We keep the signing keys after generating a new one for accessTokenValidity multiplied by this value
     // JWTs are still checked for expiration after signature verification, this doesn't extend the lifetime of the
     // sessions.
@@ -269,22 +266,20 @@ public class AccessTokenSigningKey extends ResourceDistributor.SingletonResource
 
                     // We have to generate a new key if we couldn't find one we can use for signing
                     boolean generateNewKey = true;
-                    // A read-only core creates no key. It has to keep signing and publishing whichever key the
-                    // database has, also when that key is older than the usual lifetime: nothing rotates the keys
-                    // while the primary database is down, and dropping one would make every token signed with it
-                    // fail to verify.
+                    // The retention window is the same on both cores. A replica can still contain keys the
+                    // primary has retired; publishing those would make verification depend on the JWKS source.
                     boolean readOnly = ReadOnlyMode.isEnabled(main);
 
                     KeyValueInfo[] keysFromStorage = sqlStorage.getAccessTokenSigningKeys_Transaction(appIdentifier,
                             con);
 
                     for (KeyValueInfo key : keysFromStorage) {
-                        if (readOnly || keysCreatedAfterCanVerify <= key.createdAtTime) {
+                        if (keysCreatedAfterCanVerify <= key.createdAtTime) {
                             if (keysCreatedAfterCanSign <= key.createdAtTime) {
                                 generateNewKey = false;
                             }
                             validKeysFromSQL.add(new SigningKeys.KeyInfo("d-" + key.createdAtTime, key.value,
-                                    key.createdAtTime, readOnly ? DOES_NOT_EXPIRE : signingKeyLifetime,
+                                    key.createdAtTime, signingKeyLifetime,
                                     ACCESS_TOKEN_SIGNING_ALGO));
                         }
                     }
