@@ -126,10 +126,10 @@ public class PasswordHashingUtils {
         System.arraycopy(decodedSaltBytes, 0, saltConcat, 0, decodedSaltBytes.length);
         System.arraycopy(decodedSaltSepBytes, 0, saltConcat, decodedSaltBytes.length, decodedSaltSepBytes.length);
 
-        // hashing password
+        // hashing password. UTF-8, unlike the library above: ASCII would turn other characters into "?"
         byte[] hashedBytes;
         try {
-            hashedBytes = SCrypt.scrypt(plainTextPassword.getBytes(StandardCharsets.US_ASCII), saltConcat, N,
+            hashedBytes = SCrypt.scrypt(plainTextPassword.getBytes(StandardCharsets.UTF_8), saltConcat, N,
                     response.rounds, p, 64);
         } catch (GeneralSecurityException e) {
             return false;
