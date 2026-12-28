@@ -24,6 +24,7 @@ import io.supertokens.output.Logging;
 import io.supertokens.pluginInterface.Storage;
 import io.supertokens.pluginInterface.multitenancy.AppIdentifier;
 import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
+import io.supertokens.readOnlyMode.ReadOnlyMode;
 import io.supertokens.storageLayer.StorageLayer;
 import org.jetbrains.annotations.TestOnly;
 
@@ -86,7 +87,7 @@ public abstract class CronTask extends ResourceDistributor.SingletonResource imp
         this.tenantsInfo = tenantsInfo;
         this.targetTenant = null;
         this.isPerApp = isPerApp;
-        Logging.info(main, null, "Starting task: " + jobName, false);
+        Logging.info(main, null, startingOrNot(main) + "Starting task: " + jobName, false);
     }
 
     // this cronjob will only run for the targetTenant if it's in the tenantsInfo list. This is useful for 
@@ -96,7 +97,13 @@ public abstract class CronTask extends ResourceDistributor.SingletonResource imp
         this.main = main;
         this.targetTenant = targetTenant;
         this.isPerApp = false;
-        Logging.info(main, targetTenant, "Starting task: " + jobName, false);
+        Logging.info(main, targetTenant, startingOrNot(main) + "Starting task: " + jobName, false);
+    }
+
+    // "Not " in front while the core runs in read-only mode and this is one of the jobs it does not run: they are
+    // constructed all the same, their init creates them before it registers them (see Cronjobs.addCronjob).
+    private String startingOrNot(Main main) {
+        return ReadOnlyMode.isEnabled(main) && !Cronjobs.runsInReadOnlyMode(this) ? "Not " : "";
     }
 
     void shutdownIsGoingToBeCalled() {

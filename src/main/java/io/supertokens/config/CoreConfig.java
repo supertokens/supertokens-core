@@ -183,6 +183,41 @@ public class CoreConfig {
                     + "database's connection limit. Must be >= 1. (Default: 4)")
     private int cron_storage_parallelism = 4;
 
+    @EnvName("READ_ONLY_MODE")
+    @ConfigYamlOnly
+    @JsonProperty
+    @ConfigDescription(
+            "If true, this core runs in read-only mode and never writes to its database, so it can be pointed at a "
+                    + "read replica. It serves only session refresh, without rotating the refresh token, and the JWKS "
+                    + "endpoint, plus /apiversion, /hello, /livez, /readyz and /global-request-stats; every other API "
+                    + "answers 503. The database schema must already exist. Use it for a separate instance that keeps "
+                    + "sessions going while the primary database cannot take writes. Before routing refresh traffic, "
+                    + "allow eleven minutes for a new dedicated signing key to propagate and check that all "
+                    + "verifiers have it. (Default: false)")
+    private boolean read_only_mode = false;
+
+    @EnvName("READ_ONLY_MODE_ACCESS_TOKEN_VALIDITY_SECONDS")
+    @ConfigYamlOnly
+    @JsonProperty
+    @ConfigDescription(
+            "Upper limit (seconds) for how long an access token minted in read-only mode is valid for. A session's own "
+                    + "access_token_validity still applies when it is shorter. Must be >= 1. (Default: 1800)")
+    private int read_only_mode_access_token_validity_seconds = 1800;
+
+    @EnvName("READ_ONLY_MODE_RETURNS_REFRESH_TOKEN")
+    @ConfigYamlOnly
+    @JsonProperty
+    @ConfigDescription(
+            "If false, a refresh answered in read-only mode leaves refreshToken and antiCsrfToken out of its "
+                    + "response, unless the anti-CSRF token is a fresh one for a refresh token that carries none. "
+                    + "A read-only core does not rotate the refresh token, so returning the one it was given can "
+                    + "undo a rotation a read-write core made in the meantime; a backend whose SDK leaves the "
+                    + "client's refresh token and anti-CSRF token alone when a refresh response has none should set "
+                    + "this to false. The first-party SDKs need the field, because they write the response's "
+                    + "refresh token back to the client without checking that it is there (the Go SDK clears the "
+                    + "cookie, Node and Python fail), so the default keeps it. (Default: true)")
+    private boolean read_only_mode_returns_refresh_token = true;
+
     @EnvName("PASSWORD_RESET_TOKEN_LIFETIME")
     @IgnoreForAnnotationCheck
     @JsonProperty
@@ -887,6 +922,22 @@ public class CoreConfig {
         return cron_storage_parallelism;
     }
 
+    public boolean isReadOnlyMode() {
+        return read_only_mode;
+    }
+
+    public int getReadOnlyModeAccessTokenValidityInSeconds() {
+        return read_only_mode_access_token_validity_seconds;
+    }
+
+    public long getReadOnlyModeAccessTokenValidityInMillis() {
+        return read_only_mode_access_token_validity_seconds * 1000L;
+    }
+
+    public boolean isReadOnlyModeReturnsRefreshToken() {
+        return read_only_mode_returns_refresh_token;
+    }
+
     public long getPasswordResetTokenLifetime() {
         return password_reset_token_lifetime;
     }
@@ -1438,6 +1489,12 @@ public class CoreConfig {
 
         if (cron_storage_parallelism < 1) {
             throw new InvalidConfigException("Provided cron_storage_parallelism must be >= 1");
+        }
+
+        if (read_only_mode_access_token_validity_seconds < 1) {
+            throw new InvalidConfigException("'read_only_mode_access_token_validity_seconds' must be >= 1." +
+                    (includeConfigFilePath ? " The config file can be found here: "
+                            + getConfigFileLocation(main) : ""));
         }
 
         if (bulk_migration_parallelism < 1) {

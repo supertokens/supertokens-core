@@ -69,6 +69,13 @@ public class GlobalRequestStatsAPI extends WebserverAPI {
     }
 
     @Override
+    protected boolean isAvailableInReadOnlyMode() {
+        // Counts that this core keeps in memory, and what tells an operator what a core in read-only mode answers.
+        // It reads nothing, and keeps its own credential check (see doGet).
+        return true;
+    }
+
+    @Override
     protected boolean versionNeeded(HttpServletRequest req) {
         // Unversioned operational endpoint — it carries no CDI-version-dependent behaviour.
         return false;

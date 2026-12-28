@@ -355,7 +355,8 @@ public class SessionTest5 {
 
         AccessTokenSigningKey.getInstance(process.getProcess()).setDynamicSigningKeyOverlapMS(1000);
         SigningKeys signingKeysInstance = SigningKeys.getInstance(process.getProcess());
-        assertEquals(2, signingKeysInstance.getAllKeys().size());
+        // Every count here includes the static key and the read-only mode key, which never rotate
+        assertEquals(3, signingKeysInstance.getAllKeys().size());
         assertEquals(1, signingKeysInstance.getDynamicKeys().size());
 
         String userId = "userId";
@@ -369,7 +370,7 @@ public class SessionTest5 {
         JWT.JWTPreParseInfo preParseInfoCreate = JWT.preParseJWTInfo(createInfo.accessToken.token);
 
         Thread.sleep(2000);
-        assertEquals(3, signingKeysInstance.getAllKeys().size());
+        assertEquals(4, signingKeysInstance.getAllKeys().size());
         assertEquals(2, signingKeysInstance.getDynamicKeys().size());
 
         SessionInformationHolder createInfoDuringOverlap = Session.createNewSession(process.getProcess(), userId,
@@ -380,7 +381,7 @@ public class SessionTest5 {
 
         Thread.sleep(1000);
         assertEquals(2, signingKeysInstance.getDynamicKeys().size());
-        assertEquals(3, signingKeysInstance.getAllKeys().size());
+        assertEquals(4, signingKeysInstance.getAllKeys().size());
 
         SessionInformationHolder createInfoAfterOverlap = Session.createNewSession(process.getProcess(), userId,
                 userDataInJWT,

@@ -63,6 +63,13 @@ public class LivezAPI extends WebserverAPI {
     }
 
     @Override
+    protected boolean isAvailableInReadOnlyMode() {
+        // Liveness must work on a read-only core as well: it tells an orchestrator that the process is up while
+        // every data API answers 503. It does not touch the database.
+        return true;
+    }
+
+    @Override
     protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws IOException {
         // No storage access, no lock — just confirm the process is alive and could schedule this thread.
         super.sendTextResponse(200, "OK", resp);

@@ -26,6 +26,7 @@ import io.supertokens.pluginInterface.multitenancy.AppIdentifier;
 import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
 import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoundException;
 import io.supertokens.pluginInterface.sqlStorage.SQLStorage;
+import io.supertokens.readOnlyMode.ReadOnlyMode;
 import io.supertokens.storageLayer.StorageLayer;
 import org.bouncycastle.asn1.x500.X500Name;
 import org.bouncycastle.asn1.x509.BasicConstraints;
@@ -199,6 +200,11 @@ public class SAMLCertificate extends ResourceDistributor.SingletonResource {
                  KeyValueInfo certInfo = storage.getKeyValue_Transaction(this.appIdentifier.getAsPublicTenantIdentifier(), con, SAML_CERTIFICATE_NAME);
 
                  if (keyPairInfo == null || certInfo == null) {
+                     if (ReadOnlyMode.isEnabled(main)) {
+                         // This core may not create them, and SAML is not served in read-only mode. A read-write
+                         // core creates them.
+                         return null;
+                     }
                      try {
                          generateNewCertificate();
                      } catch (Exception e) {
@@ -227,8 +233,9 @@ public class SAMLCertificate extends ResourceDistributor.SingletonResource {
                      throw new RuntimeException("Failed to deserialize key pair or certificate", e);
                  }
 
-                 // If the certificate has expired, generate and persist a new one
-                 if (this.spCertificate.getNotAfter().before(new Date())) {
+                 // If the certificate has expired, generate and persist a new one. Not in read-only mode: that
+                 // writes.
+                 if (!ReadOnlyMode.isEnabled(main) && this.spCertificate.getNotAfter().before(new Date())) {
                      try {
                          generateNewCertificate();
                          String newKeyPairStr = serializeKeyPair(spKeyPair);

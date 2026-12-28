@@ -26,6 +26,7 @@ import io.supertokens.exceptions.TokenTheftDetectedException;
 import io.supertokens.exceptions.UnauthorisedException;
 import io.supertokens.jwt.exceptions.UnsupportedJWTSigningAlgorithmException;
 import io.supertokens.output.Logging;
+import io.supertokens.readOnlyMode.ReadOnlyMode;
 import io.supertokens.pluginInterface.RECIPE_ID;
 import io.supertokens.pluginInterface.exceptions.StorageQueryException;
 import io.supertokens.pluginInterface.exceptions.StorageTransactionLogicException;
@@ -58,6 +59,14 @@ public class RefreshSessionAPI extends WebserverAPI {
     }
 
     @Override
+    protected boolean isAvailableInReadOnlyMode() {
+        // Session refresh keeps working on a read-only core, in a degraded form: the refresh token is checked
+        // against the database and a new access token is minted, but nothing is written, so the refresh token is
+        // not rotated. See Session.refreshSessionReadOnly.
+        return true;
+    }
+
+    @Override
     protected void doPost(HttpServletRequest req, HttpServletResponse resp) throws IOException, ServletException {
         SemVer version = super.getVersionFromRequest(req);
 
@@ -86,6 +95,10 @@ public class RefreshSessionAPI extends WebserverAPI {
         }
 
         try {
+            // Before the app is resolved, and not as an argument of the call below: the two have to come from the
+            // same state of the apps and tenants, which another thread can reload in between (see
+            // getHostTheCoreDoesNotKnow).
+            String hostTheCoreDoesNotKnow = getHostTheCoreDoesNotKnow(req);
             AppIdentifier appIdentifier = this.getAppIdentifier(req);
             AccessToken.VERSION accessTokenVersion = AccessToken.getAccessTokenVersionForCDI(version);
 
@@ -109,7 +122,7 @@ public class RefreshSessionAPI extends WebserverAPI {
                         recordedTokenRefresh[0] = !throttleEnabled
                                 || !ActiveUsers.wasRecentlyActive(appIdentifier, sessionUserId);
                         return recordedTokenRefresh[0];
-                    });
+                    }, hostTheCoreDoesNotKnow);
 
             if (throttleEnabled && recordedTokenRefresh[0]) {
                 // Mark by the session's user_id so the next refresh can short-circuit the mapping lookup, not
@@ -121,6 +134,16 @@ public class RefreshSessionAPI extends WebserverAPI {
 
             if (version.greaterThanOrEqualTo(SemVer.v2_21)) {
                 result.remove("idRefreshToken");
+            }
+
+            // A read-only core does not rotate the refresh token, so it serves the one it was given. A backend
+            // whose SDK leaves the client's credentials alone when a refresh response carries none can be spared a
+            // late degraded response undoing a rotation a read-write core made in the meantime: it sets
+            // read_only_mode_returns_refresh_token to false, and the refresh token is left out here, as is the
+            // anti-CSRF token the client already has (see Session.refreshSessionReadOnly).
+            if (ReadOnlyMode.isEnabled(main)
+                    && !Config.getBaseConfig(main).isReadOnlyModeReturnsRefreshToken()) {
+                result.remove("refreshToken");
             }
 
             if (version.lesserThan(SemVer.v3_0)) {

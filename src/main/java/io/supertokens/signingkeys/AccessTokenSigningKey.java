@@ -21,6 +21,7 @@ import io.supertokens.ResourceDistributor;
 import io.supertokens.config.Config;
 import io.supertokens.config.CoreConfig;
 import io.supertokens.exceptions.QuitProgramException;
+import io.supertokens.exceptions.ReadOnlyModeException;
 import io.supertokens.output.Logging;
 import io.supertokens.pluginInterface.KeyValueInfo;
 import io.supertokens.pluginInterface.KeyValueInfoWithLastUpdated;
@@ -39,6 +40,7 @@ import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoun
 import io.supertokens.pluginInterface.session.SessionStorage;
 import io.supertokens.pluginInterface.session.noSqlStorage.SessionNoSQLStorage_1;
 import io.supertokens.pluginInterface.session.sqlStorage.SessionSQLStorage;
+import io.supertokens.readOnlyMode.ReadOnlyMode;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.utils.Utils;
 import org.jetbrains.annotations.TestOnly;
@@ -80,7 +82,7 @@ public class AccessTokenSigningKey extends ResourceDistributor.SingletonResource
         try {
             this.ensureLegacyKeyTransferred();
             this.getOrCreateAndGetSigningKeys();
-        } catch (StorageQueryException | StorageTransactionLogicException e) {
+        } catch (StorageQueryException | StorageTransactionLogicException | ReadOnlyModeException e) {
             Logging.error(main, appIdentifier.getAsPublicTenantIdentifier(),
                     "Error while fetching access token signing key", false, e);
         }
@@ -135,6 +137,11 @@ public class AccessTokenSigningKey extends ResourceDistributor.SingletonResource
     public void ensureLegacyKeyTransferred()
             throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException {
         if (!this.legacyKeyTransferred) {
+            if (ReadOnlyMode.isEnabled(main)) {
+                // Moving the legacy key writes to the database. A read-only core leaves the keys as they are: it
+                // reads whichever tables the read-write cores have already moved the key into.
+                return;
+            }
             this.transferLegacyKeyToNewTable();
         }
     }
@@ -259,6 +266,9 @@ public class AccessTokenSigningKey extends ResourceDistributor.SingletonResource
 
                     // We have to generate a new key if we couldn't find one we can use for signing
                     boolean generateNewKey = true;
+                    // The retention window is the same on both cores. A replica can still contain keys the
+                    // primary has retired; publishing those would make verification depend on the JWKS source.
+                    boolean readOnly = ReadOnlyMode.isEnabled(main);
 
                     KeyValueInfo[] keysFromStorage = sqlStorage.getAccessTokenSigningKeys_Transaction(appIdentifier,
                             con);
@@ -268,12 +278,12 @@ public class AccessTokenSigningKey extends ResourceDistributor.SingletonResource
                             if (keysCreatedAfterCanSign <= key.createdAtTime) {
                                 generateNewKey = false;
                             }
-                            validKeysFromSQL.add(
-                                    new SigningKeys.KeyInfo("d-" + key.createdAtTime, key.value, key.createdAtTime,
-                                            signingKeyLifetime, ACCESS_TOKEN_SIGNING_ALGO));
+                            validKeysFromSQL.add(new SigningKeys.KeyInfo("d-" + key.createdAtTime, key.value,
+                                    key.createdAtTime, signingKeyLifetime,
+                                    ACCESS_TOKEN_SIGNING_ALGO));
                         }
                     }
-                    if (generateNewKey) {
+                    if (generateNewKey && !readOnly) {
                         String signingKey;
                         try {
                             Utils.PubPriKey rsaKeys = Utils.generateNewPubPriKey();

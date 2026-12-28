@@ -23,6 +23,7 @@ import io.supertokens.Main;
 import io.supertokens.multitenancy.Multitenancy;
 import io.supertokens.multitenancy.exception.BadPermissionException;
 import io.supertokens.output.Logging;
+import io.supertokens.readOnlyMode.ReadOnlyMode;
 import io.supertokens.pluginInterface.Storage;
 import io.supertokens.pluginInterface.multitenancy.AppIdentifier;
 import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoundException;
@@ -54,6 +55,13 @@ public class ApiVersionAPI extends WebserverAPI {
     }
 
     @Override
+    protected boolean isAvailableInReadOnlyMode() {
+        // A backend asks the core which versions it speaks before its first request to it, so a backend that
+        // starts while traffic is on a read-only core has to get its answer from that core.
+        return true;
+    }
+
+    @Override
     protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws IOException, ServletException {
         JsonObject result = new JsonObject();
         JsonArray versions = new JsonArray();
@@ -73,6 +81,10 @@ public class ApiVersionAPI extends WebserverAPI {
             }
             result.add("versions", versions);
             super.sendJsonResponse(200, result, resp);
+            if (ReadOnlyMode.isEnabled(main)) {
+                // What follows saves the domains for the dashboard, which is a write.
+                return;
+            }
 
             try {
                 Multitenancy.saveWebsiteAndAPIDomainForApp(storage, appIdentifier, websiteDomain, apiDomain);

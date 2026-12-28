@@ -33,6 +33,8 @@ import io.supertokens.pluginInterface.multitenancy.TenantConfig;
 import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
 import io.supertokens.pluginInterface.multitenancy.ThirdPartyConfig;
 import io.supertokens.pluginInterface.session.sqlStorage.SessionSQLStorage;
+import io.supertokens.pluginInterface.sqlStorage.SQLStorage;
+import io.supertokens.signingkeys.ReadOnlyModeSigningKey;
 import io.supertokens.signingkeys.SigningKeys;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.test.TestingProcessManager;
@@ -161,14 +163,16 @@ public class DeferredSigningKeyLoadingTest {
             // no key of any kind was created, so the storage was not queried for one
             assertEquals(0, countAccessTokenSigningKeys((SessionSQLStorage) storage, app));
             assertEquals(0, countJWTSigningKeys((JWTRecipeSQLStorage) storage, app));
+            assertEquals(0, countReadOnlyModeSigningKeys((SQLStorage) storage, app));
         } finally {
             StorageLayer.setStorageStillInitialisingForTesting(storage, false);
         }
 
-        // first use, once the storage is ready, creates both
-        assertEquals(2, SigningKeys.getInstance(app, main).getAllKeys().size());
+        // first use, once the storage is ready, creates them all
+        assertEquals(3, SigningKeys.getInstance(app, main).getAllKeys().size());
         assertEquals(1, countAccessTokenSigningKeys((SessionSQLStorage) storage, app));
         assertEquals(1, countJWTSigningKeys((JWTRecipeSQLStorage) storage, app));
+        assertEquals(1, countReadOnlyModeSigningKeys((SQLStorage) storage, app));
 
         process.kill();
         assertNotNull(process.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
@@ -180,5 +184,10 @@ public class DeferredSigningKeyLoadingTest {
 
     private static int countAccessTokenSigningKeys(SessionSQLStorage storage, AppIdentifier app) throws Exception {
         return storage.startTransaction(con -> storage.getAccessTokenSigningKeys_Transaction(app, con).length);
+    }
+
+    private static int countReadOnlyModeSigningKeys(SQLStorage storage, AppIdentifier app) throws Exception {
+        return storage.startTransaction(con -> storage.getKeyValue_Transaction(app.getAsPublicTenantIdentifier(), con,
+                ReadOnlyModeSigningKey.KEY_VALUE_NAME) == null ? 0 : 1);
     }
 }

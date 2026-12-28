@@ -71,8 +71,8 @@ public class JWKSTest {
         assertNotNull(process.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STARTED));
 
         List<JsonObject> keysFromStorage = SigningKeys.getInstance(process.getProcess()).getJWKS();
-        // We also get a dynamic key in the JWKs list
-        assert keysFromStorage.size() == JWTSigningKey.SupportedAlgorithms.values().length + 1;
+        // We also get a dynamic key and the read-only mode key in the JWKs list
+        assert keysFromStorage.size() == JWTSigningKey.SupportedAlgorithms.values().length + 2;
 
         process.kill();
         assertNotNull(process.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STOPPED));
@@ -89,8 +89,8 @@ public class JWKSTest {
         assertNotNull(process.checkOrWaitForEvent(ProcessState.PROCESS_STATE.STARTED));
 
         List<JsonObject> keysFromStorageBeforeJWTCreation = SigningKeys.getInstance(process.getProcess()).getJWKS();
-        // We also get a dynamic key in the JWKs list
-        assert keysFromStorageBeforeJWTCreation.size() == JWTSigningKey.SupportedAlgorithms.values().length + 1;
+        // We also get a dynamic key and the read-only mode key in the JWKs list
+        assert keysFromStorageBeforeJWTCreation.size() == JWTSigningKey.SupportedAlgorithms.values().length + 2;
         int numberOfKeysBeforeJWTCreation = keysFromStorageBeforeJWTCreation.size();
 
         String algorithm = "RS256";
