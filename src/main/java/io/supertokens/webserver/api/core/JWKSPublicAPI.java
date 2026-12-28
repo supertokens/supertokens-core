@@ -27,7 +27,6 @@ import io.supertokens.pluginInterface.exceptions.StorageTransactionLogicExceptio
 import io.supertokens.pluginInterface.multitenancy.AppIdentifier;
 import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoundException;
 import io.supertokens.readOnlyMode.ReadOnlyMode;
-import io.supertokens.signingkeys.ReadOnlyModeSigningKey;
 import io.supertokens.signingkeys.SigningKeys;
 import io.supertokens.webserver.WebserverAPI;
 import jakarta.servlet.ServletException;
@@ -37,7 +36,6 @@ import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.security.NoSuchAlgorithmException;
 import java.security.spec.InvalidKeySpecException;
-import java.util.List;
 
 public class JWKSPublicAPI extends WebserverAPI {
     public JWKSPublicAPI(Main main) {
@@ -80,13 +78,15 @@ public class JWKSPublicAPI extends WebserverAPI {
             String hostTheCoreDoesNotKnow = getHostTheCoreDoesNotKnow(req);
             AppIdentifier appIdentifier = this.getAppIdentifier(req);
             SigningKeys signingKeys = SigningKeys.getInstance(appIdentifier, main);
-            List<JsonObject> jwks = signingKeys.getJWKS();
+            SigningKeys.JWKSWithCacheDuration jwksWithCacheDuration =
+                    signingKeys.getJWKSWithCacheDuration();
             JsonObject reply = new JsonObject();
-            JsonArray jwksJsonArray = new JsonParser().parse(new Gson().toJson(jwks)).getAsJsonArray();
+            JsonArray jwksJsonArray = new JsonParser().parse(
+                    new Gson().toJson(jwksWithCacheDuration.jwks)).getAsJsonArray();
             reply.add("keys", jwksJsonArray);
-            long cacheSeconds = signingKeys.getCacheDurationInSeconds();
+            long cacheSeconds = jwksWithCacheDuration.cacheDurationSeconds;
             if (ReadOnlyMode.isEnabled(main) && (hostTheCoreDoesNotKnow != null
-                    || ReadOnlyModeSigningKey.getCached(appIdentifier, main) == null)) {
+                    || !jwksWithCacheDuration.hasReadOnlyModeKey)) {
                 // Read-only mode, and the answer can change any moment without a key being rotated: the host is no
                 // connection URI domain this core knows (the base domain is every other host, but it can also be a
                 // domain a read-write core created and this core has not read of yet, whose keys are not these),

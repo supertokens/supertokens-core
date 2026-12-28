@@ -4,7 +4,8 @@
  *    This software is licensed under the Apache License, Version 2.0 (the
  *    "License") as published by the Apache Software Foundation.
  *
- *    You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+ *    You may not use this file except in compliance with the License. You may
+ *    obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
  *
  *    Unless required by applicable law or agreed to in writing, software
  *    distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
@@ -19,6 +20,8 @@ package io.supertokens.signingkeys;
 import io.supertokens.Main;
 import io.supertokens.ResourceDistributor;
 import io.supertokens.exceptions.ReadOnlyModeException;
+import io.supertokens.output.Logging;
+import io.supertokens.output.ProblemLogger;
 import io.supertokens.pluginInterface.KeyValueInfo;
 import io.supertokens.pluginInterface.STORAGE_TYPE;
 import io.supertokens.pluginInterface.Storage;
@@ -31,7 +34,6 @@ import io.supertokens.pluginInterface.jwt.JWTSigningKeyInfo;
 import io.supertokens.pluginInterface.multitenancy.AppIdentifier;
 import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
 import io.supertokens.pluginInterface.multitenancy.exceptions.TenantOrAppNotFoundException;
-import io.supertokens.output.Logging;
 import io.supertokens.readOnlyMode.ReadOnlyMode;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.utils.Utils;
@@ -40,9 +42,14 @@ import org.jetbrains.annotations.TestOnly;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import java.security.NoSuchAlgorithmException;
+import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.security.interfaces.RSAPrivateKey;
+import java.security.interfaces.RSAPublicKey;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * The key a core in read-only mode signs the access tokens it mints with.
@@ -56,9 +63,11 @@ import java.util.Map;
  *
  * <p>The key is stored as one entry in the app's public tenant and is never rotated by the cores. Each core reads
  * it from the database once, and then again from time to time in the job that reads the database for such things
- * ({@link #readAgainWhereDue(Main)}), so that a key withdrawn or replaced in the database is neither published nor
- * signed with by a running core for longer than about a minute. After its first read, a request never waits for the
- * database for this key, on any core.
+ * ({@link #readAgainWhereDue(Main)}), so that, for as long as the database can be read, a key withdrawn or replaced
+ * in it is neither published nor signed with by a running core for longer than about a minute. A core in read-only
+ * mode that cannot read its database keeps publishing the key, and goes on signing with it for at most ten minutes
+ * after its last successful read (see {@link #getForSigning()}). After its first read, a request never waits for
+ * the database for this key, on any core.
  */
 public class ReadOnlyModeSigningKey extends ResourceDistributor.SingletonResource {
     public static final String RESOURCE_KEY = "io.supertokens.signingKeys.ReadOnlyModeSigningKey";
@@ -95,28 +104,70 @@ public class ReadOnlyModeSigningKey extends ResourceDistributor.SingletonResourc
         readAgainAfterMillis = millis;
     }
 
+    @TestOnly
+    public static void resetReadAgainAfterMillisForTesting() {
+        readAgainAfterMillis = READ_AGAIN_AFTER_MILLIS;
+    }
+
+    // How old the last successful read of the key may be before a core in read-only mode stops signing with it.
+    // Publishing it in JWKS does not stop with age: while the database is away this core can be the only JWKS a
+    // verifier can reach.
+    private static final long MAX_UNCONFIRMED_KEY_AGE_MILLIS = 10 * 60 * 1000;
+    private static volatile long maxUnconfirmedKeyAgeMillis = MAX_UNCONFIRMED_KEY_AGE_MILLIS;
+
+    @TestOnly
+    public static void setMaxUnconfirmedKeyAgeMillisForTesting(long millis) {
+        maxUnconfirmedKeyAgeMillis = millis;
+    }
+
+    @TestOnly
+    public static void resetMaxUnconfirmedKeyAgeMillisForTesting() {
+        maxUnconfirmedKeyAgeMillis = MAX_UNCONFIRMED_KEY_AGE_MILLIS;
+    }
+
+    // The value of a probe signature checking that the stored private key matches the stored public key.
+    private static final String MATCH_PROBE = "supertokens-read-only-mode-signing-key-probe";
+
     private final Main main;
     private final AppIdentifier appIdentifier;
-    // What the database had at the last read. null before the first one, and when the database has no key.
-    // Immutable once stored.
-    private volatile JWTSigningKeyInfo key;
-    // When the database was last read for the key; 0 before the first read.
-    private volatile long lastLoadAt;
+    private final ProblemLogger problemLogger;
+    // The key and the time of its last successful read, replaced together: a reader cannot see a key with the time
+    // of another read. null before the first read.
+    private volatile Snapshot snapshot;
+    // Whether the one ERROR for signing with a key that could not be confirmed was logged since the last read.
+    private final AtomicBoolean unconfirmedSigningLogged = new AtomicBoolean(false);
+
+    private static final class Snapshot {
+        // What the database had at that read. null when the database has no key, or a malformed one.
+        final JWTSigningKeyInfo key;
+        // When the database was last read successfully; 0 before the first read.
+        final long lastLoadAt;
+
+        Snapshot(@Nullable JWTSigningKeyInfo key, long lastLoadAt) {
+            this.key = key;
+            this.lastLoadAt = lastLoadAt;
+        }
+    }
 
     private ReadOnlyModeSigningKey(AppIdentifier appIdentifier, Main main) throws TenantOrAppNotFoundException {
         this.main = main;
         this.appIdentifier = appIdentifier;
+        this.problemLogger = new ProblemLogger(main, appIdentifier.getAsPublicTenantIdentifier());
         if (StorageLayer.isStorageStillInitialising(main, appIdentifier)) {
             // Querying the storage here would wait for its pool initialisation (see
-            // StorageLayer.isStorageStillInitialising). The key is created or loaded on first use instead.
+            // StorageLayer.isStorageStillInitialising). The key is created or loaded by the job or at start-up.
             return;
         }
         try {
-            this.get();
+            if (ReadOnlyMode.isEnabled(main)) {
+                readFromStorage();
+            } else {
+                this.get();
+            }
         } catch (StorageQueryException | StorageTransactionLogicException | TenantOrAppNotFoundException e) {
             if (ReadOnlyMode.isEnabled(main)) {
-                // A request asks for the key again (see get), and gets the same answer as for anything else this
-                // core cannot read from its database.
+                // The job reads the key again (see readAgainWhereDue). Until then a request gets the answer for a
+                // key that was never read.
                 Logging.error(main, appIdentifier.getAsPublicTenantIdentifier(),
                         "Error while reading the read-only mode signing key", false, e);
             }
@@ -155,9 +206,10 @@ public class ReadOnlyModeSigningKey extends ResourceDistributor.SingletonResourc
                 try {
                     newResources.put(new ResourceDistributor.KeyClass(app, RESOURCE_KEY),
                             new ReadOnlyModeSigningKey(app, main));
-                } catch (TenantOrAppNotFoundException e) {
-                    Logging.error(main, app.getAsPublicTenantIdentifier(), e.getMessage(), false);
-                    // continue loading other resources
+                } catch (Exception e) {
+                    // A bad app must stop neither the start-up nor the other apps.
+                    Logging.error(main, app.getAsPublicTenantIdentifier(),
+                            "Could not load the read-only mode signing key: " + e.getMessage(), false);
                 }
             }
         }
@@ -176,17 +228,25 @@ public class ReadOnlyModeSigningKey extends ResourceDistributor.SingletonResourc
     public static void readAgainWhereDue(Main main) {
         for (ResourceDistributor.SingletonResource resource : main.getResourceDistributor()
                 .getAllResourcesWithResourceKey(RESOURCE_KEY).values()) {
-            ((ReadOnlyModeSigningKey) resource).readAgainWhereDue();
+            ReadOnlyModeSigningKey keyResource = (ReadOnlyModeSigningKey) resource;
+            try {
+                keyResource.readAgainWhereDue();
+            } catch (Exception e) {
+                // One app's failure must stop neither the job nor the other apps.
+                Logging.warn(main, keyResource.appIdentifier.getAsPublicTenantIdentifier(),
+                        "Could not refresh the read-only mode signing key of app "
+                                + keyResource.appIdentifier.getAsPublicTenantIdentifier() + ": " + e.getMessage());
+            }
         }
     }
 
     /**
      * The key, or null when the database has none.
      *
-     * <p>The database is read for it here only by the first caller: a core that is not in read-only mode creates it
-     * then, and one in read-only mode reads it. Every later call is a lookup in memory, on any core and for any
-     * caller, also one that holds a connection of its own; what the database has now is read by the job (see
-     * {@link #readAgainWhereDue(Main)}).
+     * <p>The database is read for it here only by the first caller on a core that is not in read-only mode, which
+     * creates it then. On a core in read-only mode this never reads: the constructor and {@link #refreshFromStorage()}
+     * do before the core serves, and the job does after that (see {@link #readAgainWhereDue(Main)}). Every call is
+     * a lookup in memory, on any core and for any caller, also one that holds a connection of its own.
      *
      * <p>A core that is not in read-only mode only publishes the key, so when it cannot be created or read that is
      * logged and null is returned: no request of that core fails for this key, and it is tried again by the job. A
@@ -196,18 +256,19 @@ public class ReadOnlyModeSigningKey extends ResourceDistributor.SingletonResourc
     @Nullable
     public JWTSigningKeyInfo get()
             throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException {
-        if (this.lastLoadAt != 0) {
-            return this.key;
-        }
+        Snapshot current = this.snapshot;
         if (ReadOnlyMode.isEnabled(main)) {
-            return reload();
+            return current == null ? null : current.key;
+        }
+        if (current != null) {
+            return current.key;
         }
         try {
             return createIfMissing();
         } catch (StorageQueryException | StorageTransactionLogicException e) {
             // Not retried by the next request, which has the same answer from memory, but by the job (see
             // readAgainWhereDue): a request of this core does not go to the database for it again and again.
-            this.lastLoadAt = System.currentTimeMillis();
+            this.snapshot = new Snapshot(null, System.currentTimeMillis());
             Logging.error(main, appIdentifier.getAsPublicTenantIdentifier(),
                     "Could not create or read the read-only mode signing key. It is not published until it can be.",
                     false, e);
@@ -215,12 +276,108 @@ public class ReadOnlyModeSigningKey extends ResourceDistributor.SingletonResourc
         }
     }
 
+    /**
+     * Reads the key from the database now and replaces the cached snapshot. It never creates the key. A core in
+     * read-only mode calls it before it serves anything (Main), so that a request never reads the database for the
+     * key.
+     */
+    @Nullable
+    public JWTSigningKeyInfo refreshFromStorage()
+            throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException {
+        return readFromStorage();
+    }
+
+    // Whether the cached key can be signed with at this moment. Memory-only: reads the snapshot and the clock, and
+    // never the database.
+    public enum SigningAvailability {
+        READY,
+        KEY_NOT_READY_YET,
+        KEY_NOT_CONFIRMED
+    }
+
+    // One look at the snapshot: the key, when it was last confirmed and whether it can be signed with right now.
+    private static final class SigningState {
+        final JWTSigningKeyInfo key;
+        final long lastLoadAt;
+        final long now;
+        final SigningAvailability availability;
+
+        SigningState(JWTSigningKeyInfo key, long lastLoadAt, long now, SigningAvailability availability) {
+            this.key = key;
+            this.lastLoadAt = lastLoadAt;
+            this.now = now;
+            this.availability = availability;
+        }
+    }
+
+    private SigningState signingState() {
+        Snapshot current = this.snapshot;
+        long now = System.currentTimeMillis();
+        JWTSigningKeyInfo key = current == null ? null : current.key;
+        long lastLoadAt = current == null ? 0 : current.lastLoadAt;
+        SigningAvailability availability;
+        if (key == null || now - key.createdAtTime < publicationDelayMillis) {
+            availability = SigningAvailability.KEY_NOT_READY_YET;
+        } else if (lastLoadAt == 0 || now - lastLoadAt > maxUnconfirmedKeyAgeMillis) {
+            availability = SigningAvailability.KEY_NOT_CONFIRMED;
+        } else {
+            availability = SigningAvailability.READY;
+        }
+        return new SigningState(key, lastLoadAt, now, availability);
+    }
+
+    /**
+     * Whether the cached key can be signed with right now. Memory-only: reads the cached snapshot and the clock,
+     * and never the database. {@link #getForSigning()} applies this same condition in read-only mode, and the
+     * readiness check asks it as well, so that a core that answers READY signs with the key and one that answers
+     * 503 does not.
+     */
+    public SigningAvailability getSigningAvailability() {
+        return signingState().availability;
+    }
+
+    /**
+     * The same for a caller that has the app identifier, without creating the resource of an app that has none
+     * (creating one reads the database on a core that is not in read-only mode). For the readiness check.
+     */
+    public static SigningAvailability getSigningAvailability(AppIdentifier appIdentifier, Main main) {
+        ResourceDistributor.SingletonResource resource = main.getResourceDistributor()
+                .getExactResource(appIdentifier, RESOURCE_KEY);
+        if (resource == null) {
+            return SigningAvailability.KEY_NOT_READY_YET;
+        }
+        return ((ReadOnlyModeSigningKey) resource).getSigningAvailability();
+    }
+
     // Publication (get) is immediate. Signing is deliberately separate: a verifier can still have the previous
-    // JWKS even when this core and its replica already have the replacement.
+    // JWKS even when this core and its replica already have the replacement. A core in read-only mode also stops
+    // signing with a key it could not confirm for a long time, while it keeps publishing it.
     public JWTSigningKeyInfo getForSigning()
             throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException {
+        long now = System.currentTimeMillis();
+        if (ReadOnlyMode.isEnabled(main)) {
+            SigningState state = signingState();
+            if (state.availability == SigningAvailability.KEY_NOT_READY_YET) {
+                throw new ReadOnlyModeException("Read-only mode: the access token signing key is not ready yet.",
+                        ReadOnlyMode.RETRY_AFTER_NOT_READ_YET_SECONDS);
+            }
+            if (state.availability == SigningAvailability.KEY_NOT_CONFIRMED) {
+                long lastLoadAt = state.lastLoadAt;
+                if (this.unconfirmedSigningLogged.compareAndSet(false, true)) {
+                    Logging.error(main, appIdentifier.getAsPublicTenantIdentifier(),
+                            "Read-only mode: the read-only mode signing key of app "
+                                    + appIdentifier.getAsPublicTenantIdentifier() + " has not been confirmed for "
+                                    + (lastLoadAt == 0 ? "any time" : (state.now - lastLoadAt) + " ms")
+                                    + "; refusing to sign dynamic JWT refreshes with it until the database can be "
+                                    + "read again. The key is still published in JWKS.", true);
+                }
+                throw new ReadOnlyModeException("Read-only mode: the access token signing key could not be " +
+                        "confirmed recently. Retry later.", ReadOnlyMode.RETRY_AFTER_NOT_READ_YET_SECONDS);
+            }
+            return state.key;
+        }
         JWTSigningKeyInfo current = get();
-        if (current == null || System.currentTimeMillis() - current.createdAtTime < publicationDelayMillis) {
+        if (current == null || now - current.createdAtTime < publicationDelayMillis) {
             throw new ReadOnlyModeException("Read-only mode: the access token signing key is not ready yet.",
                     ReadOnlyMode.RETRY_AFTER_NOT_READ_YET_SECONDS);
         }
@@ -229,29 +386,34 @@ public class ReadOnlyModeSigningKey extends ResourceDistributor.SingletonResourc
 
     // See readAgainWhereDue(Main). A resource whose app's storage was still initialising when it was made reads or
     // creates the key here once that is over, so that it does not depend on a request for it.
-    void readAgainWhereDue() {
+    private void readAgainWhereDue() {
         if (StorageLayer.isStorageStillInitialising(main, appIdentifier)) {
-            // The job would wait for the pool; the first caller reads the key instead (see get).
+            // The job would wait for the pool; a later run reads the key once that is over.
             return;
         }
-        if (ReadOnlyMode.isEnabled(main) && System.currentTimeMillis() - this.lastLoadAt < readAgainAfterMillis) {
+        Snapshot current = this.snapshot;
+        long lastLoadAt = current == null ? 0 : current.lastLoadAt;
+        if (ReadOnlyMode.isEnabled(main) && System.currentTimeMillis() - lastLoadAt < readAgainAfterMillis) {
             return;
         }
         try {
             if (ReadOnlyMode.isEnabled(main)) {
-                reload();
+                readFromStorage();
             } else {
                 // Read first, as that is all it takes while the database has the key. Only when the database has
-                // none at all is one made, as at the first read.
-                if (reload() == null) {
+                // none at all is one made, as at the first read. A malformed row stays as it is: replacing a key
+                // is the operator's decision.
+                if (readFromStorage() == null) {
                     createIfMissing();
                 }
             }
-        } catch (StorageQueryException | StorageTransactionLogicException | TenantOrAppNotFoundException e) {
-            // What was read before is kept, and the job tries again. Not an error to report on every run: when a
-            // database cannot be read, that is reported by what asked for it.
-            Logging.debug(main, appIdentifier.getAsPublicTenantIdentifier(),
-                    "Could not read the read-only mode signing key again. What was read before is kept.");
+        } catch (StorageQueryException | StorageTransactionLogicException | TenantOrAppNotFoundException |
+                 ReadOnlyModeException e) {
+            // What was read before is kept, and the job tries again later.
+            long now = System.currentTimeMillis();
+            this.problemLogger.warn("Could not read the read-only mode signing key of app "
+                    + appIdentifier.getAsPublicTenantIdentifier() + " again; what was read before is kept ("
+                    + ProblemLogger.lastSuccessfulRead(lastLoadAt, now) + "): " + e.getMessage());
         }
     }
 
@@ -266,33 +428,32 @@ public class ReadOnlyModeSigningKey extends ResourceDistributor.SingletonResourc
     public static JWTSigningKeyInfo getCached(AppIdentifier appIdentifier, Main main) {
         ResourceDistributor.SingletonResource resource = main.getResourceDistributor()
                 .getExactResource(appIdentifier, RESOURCE_KEY);
-        return resource == null ? null : ((ReadOnlyModeSigningKey) resource).key;
+        if (resource == null) {
+            return null;
+        }
+        Snapshot snapshot = ((ReadOnlyModeSigningKey) resource).snapshot;
+        return snapshot == null ? null : snapshot.key;
     }
 
     /**
-     * Reads the key from the database and replaces the cached one with what it finds (nothing when there is none).
-     * It only reads, so it is what a core in read-only mode does when it is asked for the key.
+     * Reads the key from the database and replaces the cached one with what it finds (nothing when there is none,
+     * and nothing when the stored value is malformed, which is logged and treated as a missing key). It only reads,
+     * so it is what a core in read-only mode does.
      */
     @Nullable
-    private JWTSigningKeyInfo reload()
+    private JWTSigningKeyInfo readFromStorage()
             throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException {
-        JWTSigningKeyInfo loaded = null;
         Storage storage = StorageLayer.getStorage(this.appIdentifier.getAsPublicTenantIdentifier(), main);
+        KeyValueInfo fromStorage = null;
         if (storage.getType() == STORAGE_TYPE.SQL) {
-            KeyValueInfo fromStorage = storage.getKeyValue(this.appIdentifier.getAsPublicTenantIdentifier(),
-                    KEY_VALUE_NAME);
-            if (fromStorage != null) {
-                loaded = fromStorage(fromStorage);
-            }
+            fromStorage = storage.getKeyValue(this.appIdentifier.getAsPublicTenantIdentifier(), KEY_VALUE_NAME);
         }
-        this.key = loaded;
-        this.lastLoadAt = System.currentTimeMillis();
-        return loaded;
+        return updateSnapshotFromStored(fromStorage);
     }
 
     // Makes sure the database has the key, and returns it. The read and the write run in one transaction and the
     // read locks the entry on storages that support it, so cores that start at the same time on the same database
-    // end up with the one key that was stored first.
+    // end up with the one key that was stored first. An entry that is there is never overwritten, malformed or not.
     @Nullable
     private JWTSigningKeyInfo createIfMissing()
             throws StorageQueryException, StorageTransactionLogicException, TenantOrAppNotFoundException {
@@ -300,7 +461,7 @@ public class ReadOnlyModeSigningKey extends ResourceDistributor.SingletonResourc
         if (!(storage instanceof ActivityLogSQLStorage)) {
             // Not an SQL storage of this core (which only has read-only mode on SQL storages): there is nothing
             // to create, and a read answers whether the database has the key.
-            return reload();
+            return readFromStorage();
         }
         ActivityLogSQLStorage sqlStorage = (ActivityLogSQLStorage) storage;
         TenantIdentifier publicTenant = this.appIdentifier.getAsPublicTenantIdentifier();
@@ -323,15 +484,64 @@ public class ReadOnlyModeSigningKey extends ResourceDistributor.SingletonResourc
                             + "setting, not a change to a user's or a tenant's data.");
         });
         // Remembered only once the transaction has committed: a key that did not get stored must not be served.
-        return fromStorage(stored);
+        return updateSnapshotFromStored(stored);
     }
 
-    @Nonnull
-    private JWTSigningKeyInfo fromStorage(@Nonnull KeyValueInfo fromStorage) {
-        JWTSigningKeyInfo loaded = new JWTAsymmetricSigningKeyInfo(KEY_ID_PREFIX + fromStorage.createdAtTime,
-                fromStorage.createdAtTime, ALGORITHM, fromStorage.value);
-        this.key = loaded;
-        this.lastLoadAt = System.currentTimeMillis();
+    // Stores the snapshot for what a read of the database returned and returns the usable key (null when there is
+    // none or it is malformed).
+    @Nullable
+    private JWTSigningKeyInfo updateSnapshotFromStored(@Nullable KeyValueInfo fromStorage) {
+        JWTSigningKeyInfo loaded = null;
+        if (fromStorage == null) {
+            this.problemLogger.ok("The read-only mode signing key of app "
+                    + appIdentifier.getAsPublicTenantIdentifier() + " can be read from the database again.");
+        } else {
+            loaded = parseStoredKey(fromStorage);
+            if (loaded != null) {
+                this.problemLogger.ok("The read-only mode signing key of app "
+                        + appIdentifier.getAsPublicTenantIdentifier() + " can be read from the database again.");
+            }
+        }
+        this.snapshot = new Snapshot(loaded, System.currentTimeMillis());
+        this.unconfirmedSigningLogged.set(false);
         return loaded;
+    }
+
+    // Validates the stored value before it is used: both halves present, parseable as RSA keys for RS256, and the
+    // pair matches. A value that fails is logged and treated as no key; this never throws.
+    @Nullable
+    private JWTSigningKeyInfo parseStoredKey(@Nonnull KeyValueInfo fromStorage) {
+        String value = fromStorage.value == null ? "" : fromStorage.value;
+        // Split at the first separator and keep empty parts, so that "|abc", "abc|" and "|" are all caught.
+        String[] parts = value.split("[|;]", 2);
+        if (parts.length != 2 || parts[0].isEmpty() || parts[1].isEmpty()) {
+            return malformedKey("it does not have both a public and a private key");
+        }
+        try {
+            PublicKey publicKey = Utils.getPublicKeyFromString(parts[0], JWTSigningKey.SupportedAlgorithms.RS256);
+            PrivateKey privateKey = Utils.getPrivateKeyFromString(parts[1], JWTSigningKey.SupportedAlgorithms.RS256);
+            if (!(publicKey instanceof RSAPublicKey) || !(privateKey instanceof RSAPrivateKey)) {
+                return malformedKey("the keys are not RSA keys");
+            }
+            String signature = Utils.signWithPrivateKey(MATCH_PROBE, parts[1], false);
+            if (!Utils.verifyWithPublicKey(MATCH_PROBE, signature, parts[0], false)) {
+                return malformedKey("the private key does not match the public key");
+            }
+            return new JWTAsymmetricSigningKeyInfo(KEY_ID_PREFIX + fromStorage.createdAtTime,
+                    fromStorage.createdAtTime, ALGORITHM, parts[0], parts[1]);
+        } catch (Exception e) {
+            return malformedKey("it is not a valid RSA key pair: " + e.getMessage());
+        }
+    }
+
+    @Nullable
+    private JWTSigningKeyInfo malformedKey(String reason) {
+        Snapshot current = this.snapshot;
+        long lastSuccessfulReadAt = current == null ? 0 : current.lastLoadAt;
+        long now = System.currentTimeMillis();
+        this.problemLogger.warn("The read-only mode signing key stored for app "
+                + appIdentifier.getAsPublicTenantIdentifier() + " is malformed and is ignored: " + reason + "; "
+                + ProblemLogger.lastSuccessfulRead(lastSuccessfulReadAt, now) + ".");
+        return null;
     }
 }

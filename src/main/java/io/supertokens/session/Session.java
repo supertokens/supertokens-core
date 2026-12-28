@@ -973,9 +973,12 @@ public class Session {
                     ReadOnlyMode.RETRY_AFTER_NOT_SERVED_SECONDS);
         }
         try {
-            // In read-only mode these only read: the key caches are filled from the database and no key is created
-            // (see AccessTokenSigningKey, JWTSigningKey and RefreshTokenKey).
-            warmSigningMaterial(tenantIdentifier, main);
+            // Nothing here reads the database for a signing key or waits for a lock, so that a refresh takes no
+            // longer than its one bounded read below: the keys are in memory before the core serves and are kept
+            // current by the job (see SigningKeys, ReadOnlyModeSigningKey and RefreshTokenKey), and a key that is
+            // not in memory is a retry, from its getter. Nor does the refresh ask for more than the key of the token
+            // it mints: a session with the static key does not depend on the dynamic keys, and a dynamic JWT only
+            // on the key of read-only mode.
             // What the read-write refresh reads as well (see getSessionInfo_Transaction), so that the session's
             // user id is the one it reports: for a linked login method the primary user's id. In a transaction of
             // its own that takes no row lock and cannot write (see SessionSQLStorage.getSessionInfo), as a
@@ -1003,13 +1006,15 @@ public class Session {
 
             boolean useStaticKey = shouldUseStaticKey != null ? shouldUseStaticKey : sessionInfo.useStaticKey;
             String antiCsrfToken = null;
+            // Whether the access token's anti-CSRF token is a fresh one, which the client has to learn from the
+            // response, or the one the refresh token carries, which the client already has.
+            boolean freshAntiCsrfToken = false;
             if (enableAntiCsrf) {
                 // The refresh token is returned unchanged, so it keeps the anti-CSRF token embedded in it, and the
                 // access token has to carry that same one. A refresh token from before anti-CSRF existed has none:
                 // it gets a fresh one for the access token only. It is not stored, so nothing is written.
-                antiCsrfToken = refreshTokenInfo.antiCsrfToken != null
-                        ? refreshTokenInfo.antiCsrfToken
-                        : UUID.randomUUID().toString();
+                freshAntiCsrfToken = refreshTokenInfo.antiCsrfToken == null;
+                antiCsrfToken = freshAntiCsrfToken ? UUID.randomUUID().toString() : refreshTokenInfo.antiCsrfToken;
             }
             // Static sessions and the two oldest formats keep their usual keys. For dynamic JWTs the
             // dedicated key must be published before use: never fall back to a replica's old dynamic key.
@@ -1033,10 +1038,18 @@ public class Session {
                     sessionInfo.timeCreated);
             TokenInfo idRefreshToken = new TokenInfo(UUID.randomUUID().toString(), unchangedRefreshToken.expiry,
                     unchangedRefreshToken.createdTime);
+            // With read_only_mode_returns_refresh_token false the response leaves out what the client already has:
+            // the refresh token (see RefreshSessionAPI) and the anti-CSRF token embedded in it, which the access
+            // token carries. A backend whose SDK then keeps the client's credentials cannot be made to undo, by a
+            // late degraded response, a rotation a read-write core made in the meantime. A fresh anti-CSRF token is
+            // still returned: the client has no other way to learn it.
+            boolean leavesOutTheClientsCredentials =
+                    !Config.getBaseConfig(main).isReadOnlyModeReturnsRefreshToken() && !freshAntiCsrfToken;
             SessionInformationHolder refreshed = new SessionInformationHolder(
                     new SessionInfo(refreshTokenInfo.sessionHandle, sessionInfo.userId,
                             sessionInfo.recipeUserId, sessionInfo.userDataInJWT, tenantIdentifier.getTenantId()),
-                    accessToken, unchangedRefreshToken, idRefreshToken, antiCsrfToken);
+                    accessToken, unchangedRefreshToken, idRefreshToken,
+                    leavesOutTheClientsCredentials ? null : antiCsrfToken);
             logFirstReadOnlyModeRefresh(main, tenantIdentifier);
             return refreshed;
         } catch (NoSuchAlgorithmException | InvalidKeyException | InvalidKeySpecException | SignatureException e) {
@@ -1063,7 +1076,16 @@ public class Session {
             // The session ended between the read above and now.
             throw new ReadOnlyModeException(READ_ONLY_MODE_SESSION_UNKNOWN);
         }
-        return Math.min(now + validity, sessionExpiry);
+        // A JWT keeps its expiry in whole seconds and drops the milliseconds (see AccessTokenInfo), so a session
+        // that ends within the current second would be minted a token whose exp is not later than its iat: expired
+        // the moment it is issued. Floor the expiry of every format the same way before deciding, and ask to retry
+        // when nothing would be left of it. The floor never moves the expiry past the session's own.
+        long expiry = Math.min(now + validity, sessionExpiry);
+        expiry -= expiry % 1000;
+        if (expiry <= now) {
+            throw new ReadOnlyModeException(READ_ONLY_MODE_SESSION_UNKNOWN);
+        }
+        return expiry;
     }
 
     // One warning per process, with the first refresh it serves in read-only mode, so that the mode is visible in

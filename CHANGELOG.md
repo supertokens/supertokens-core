@@ -9,19 +9,26 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Adds `read_only_mode` (default `false`): a core in this mode never writes to its database, so it can be pointed at
   a read replica and keep sessions going while the primary database cannot take writes. It creates no schema, tenant
-  or signing key and runs one job only, the one that reads apps, tenants and their settings from the database. Its
-  storage opens connections that refuse writes, so that nothing writes by mistake either, also when such a core is
-  pointed at a primary by mistake. It serves only `POST /recipe/session/refresh` and
-  `GET /.well-known/jwks.json`, plus `/apiversion`, `/hello` and `/livez` (a backend asks a core which versions it
-  speaks before its first request to it, so one that starts during the outage has to get that answer from this core
-  too), and `GET /global-request-stats`, the request counts it keeps in memory, and answers every other API with
-  503 and a `Retry-After` header. It needs a storage plugin that supports `StorageInitMode.READ_ONLY` and a database
-  that a read-write core has set up; otherwise it refuses to start.
+  or signing key and runs one job only, the one that reloads apps, tenants, their settings and its signing key
+  caches from the database. Its storage opens connections that refuse writes, so that nothing writes by mistake
+  either, also when such a core is pointed at a primary by mistake. It serves only `POST /recipe/session/refresh`
+  and `GET /.well-known/jwks.json`, plus `/apiversion`, `/hello`, `/livez` and `/readyz` (a backend asks a core which
+  versions it speaks before its first request to it, so one that starts during the outage has to get that answer
+  from this core too), and `GET /global-request-stats`, the request counts it keeps in memory, and answers every
+  other API with 503 and a `Retry-After` header. It needs a storage plugin that supports
+  `StorageInitMode.READ_ONLY` and a database that a read-write core has set up; otherwise it refuses to start.
+- New endpoint `GET /readyz`, for the router: it reads memory only. A core in read-only mode answers 200
+  `{"status":"READY"}` once the refresh token key is cached, the key of read-only mode can be signed with and
+  the key caches are loaded with a dynamic key that can still verify tokens (its JWKS is served from them), and
+  503 with `Retry-After: 5` otherwise, so that refresh traffic is sent only to a standby that can sign it. `/hello`
+  stays what it was, an answer that the database can be read; a core that is not in read-only mode answers 200 `OK`.
+  Like `/hello` it is served on both ports.
 - Session refresh on a core in read-only mode checks the refresh token against the session and mints a new access
-  token, and nothing else: the refresh token is returned unchanged, and rotation, theft detection, revocation and the
-  activity log are paused until traffic returns to a read-write core. While such a core serves traffic, a refresh
-  token that is current in its database can therefore be used any number of times, also one that a read-write core
-  has rotated out or revoked in the meantime and the replica has not received yet, and nothing detects or records
+  token, and nothing else: the refresh token is returned unchanged by default (see
+  `read_only_mode_returns_refresh_token` below), and rotation, theft detection, revocation and the activity log are
+  paused until traffic returns to a read-write core. While such a core serves traffic, a refresh token that is
+  current in its database can therefore be used any number of times, also one that a read-write core has rotated out
+  or revoked in the meantime and the replica has not received yet, and nothing detects or records
   that. Route traffic back to a read-write core as soon as the primary database can take writes. The session is
   read the way a read-write refresh reads it, so its user id is the same (for a linked login method the primary
   user's), and the token it mints never outlives the session.
@@ -68,11 +75,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   core publishes it in its JWKS with its other keys, whether or not it is in read-only mode. It is the key a core in
   read-only mode signs with, so verifiers have it before such a core is first used.
   `/.well-known/jwks.json` and `/recipe/jwt/jwks` therefore return one key more than before. The cores do not rotate
-  it. Each core reads it from the database once, and then again in the job that reads the database every minute
-  (`SyncCoreConfigWithDb`), so that a key withdrawn or replaced in the database (`key_value`,
-  `read_only_mode_access_token_signing_key`) is neither published nor signed with by a running core after about a
-  minute, whichever core a verifier takes its JWKS from. Access tokens that were signed with it stop verifying when
-  they expire at the latest. After that first read, no request reads the database for this key.
+  it. Each core reads it from the database once, and then again in the job that reads the database (every minute
+  on a core that is not in read-only mode, and every 5 seconds on one in read-only mode, which reads this key again
+  once a minute has passed since its last read) (`SyncCoreConfigWithDb`), so that a key withdrawn or replaced in
+  the database (`key_value`, `read_only_mode_access_token_signing_key`) is neither published nor signed with by a
+  running core after about a minute, whichever core a verifier takes its JWKS from. Access tokens that were signed
+  with it stop verifying when they expire at the latest. After that first read, no request reads the database for
+  this key.
 - Before a core in read-only mode serves traffic, every core that verifies access tokens and every verifier that
   takes its JWKS from the core has to run this version: an older one does not know that key and rejects such a
   token. Start a read-write core of this version on the database first; it creates the key. All cores cap the
@@ -86,6 +95,41 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   health and JWKS requests. For a single connection URI domain, `max_concurrent_requests_per_cud` below that
   pool size with `concurrency_cap_reserved_pool_percent: 100` rejects excess refreshes with 429 and `Retry-After`
   before they queue for storage. The database timeout alone does not bound time in the HTTP queue.
+- A refresh on a core in read-only mode does exactly one database read, the session in a read-only transaction
+  without a row lock, bounded by the storage plugin's timeout (the PostgreSQL plugin's
+  `postgresql_read_only_session_timeout_ms`, 800 ms by default, covering pool acquisition and every round trip). A
+  request never reads the database for a signing key or the refresh token key and never waits for a lock on one:
+  those are read before the core serves anything, and the job then re-reads the dynamic keys while a rotation is
+  due, a static key that is missing, and the key of read-only mode once a minute. A key that is not in memory is
+  answered with 503 and `Retry-After: 5`; a refresh needs only the key of the token format it mints. A static JWT
+  signing key created while the core runs is read by the job within about 25 seconds.
+- A core in read-only mode re-reads its ordinary dynamic signing keys in its job while a rotation is overdue,
+  at its first run that is at least 20 seconds after its last read, because it cannot create the replacement
+  itself. Its JWKS answer is then cacheable for at most 20 seconds and never beyond the moment it may read again,
+  so a verifier that takes its JWKS from such a core holds an answer without the new key for at most about half a
+  minute after a read-write core created it, while that core goes on signing with the old key for 60 seconds. Its
+  answer is never cacheable for
+  more than ten minutes, and at most 60 seconds while the host is not a connection URI domain it knows or its key
+  of read-only mode is missing.
+- A session that ends within the current second is answered with 503 and `Retry-After: 1` instead of an access
+  token whose `exp` is not later than its `iat`; expiry is floored to whole seconds for every format and never
+  moves past the session's own. The degraded marker is `stDegraded: {"v": 1}` only, and the token's issue time is
+  the standard `iat` claim.
+- A stored key of read-only mode that is not a valid matching RSA key pair is logged and treated as no key on any
+  core, and is never overwritten. A core in read-only mode stops signing dynamic JWT refreshes with a key it
+  could not read again for 10 minutes (it keeps publishing the key in JWKS and answers 503 with `Retry-After: 5`,
+  logging one ERROR), and signs with it again after one successful read. Problems the job keeps running into (a
+  failed read, a malformed key) are logged when they appear, at most once a minute while they last, and once when
+  they end.
+- New config `read_only_mode_returns_refresh_token` (default `true`). With `false`, a refresh answered in
+  read-only mode leaves `refreshToken` and `antiCsrfToken` out of its response, unless the anti-CSRF token is a
+  fresh one for a refresh token that carries none. A read-only core does not rotate the refresh token, so returning
+  the one it was given can undo a rotation a read-write core made in the meantime; it is for backends whose SDK
+  leaves the client's credentials alone when a refresh response carries none. The first-party SDKs need the field
+  (Go v0.26.1 writes an empty token without it, Node and Python fail), so the default keeps it.
+- See [`docs/READ-ONLY-MODE.md`](docs/READ-ONLY-MODE.md) for the operator guide: prerequisites and rollout order,
+  running a standby, what is paused, the answers a caller can get, keys and JWKS, failover and safe switchback,
+  what stays outside Core, observability, limitations and drills.
 
 ## [12.6.0]
 

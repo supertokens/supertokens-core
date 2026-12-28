@@ -60,6 +60,7 @@ import io.supertokens.readOnlyMode.ReadOnlyMode;
 import io.supertokens.session.refreshToken.RefreshTokenKey;
 import io.supertokens.signingkeys.AccessTokenSigningKey;
 import io.supertokens.signingkeys.ReadOnlyModeSigningKey;
+import io.supertokens.signingkeys.SigningKeys;
 import io.supertokens.storageLayer.StorageLayer;
 import io.supertokens.telemetry.TelemetryProvider;
 import io.supertokens.useridmapping.UserIdMapping;
@@ -91,9 +92,9 @@ public class Main {
     private static final String READ_ONLY_MODE_NOTICE =
             "This core is running in READ-ONLY MODE (read_only_mode: true): it never writes to its database. It " +
                     "serves session refresh, without rotating the refresh token, and /.well-known/jwks.json, " +
-                    "/apiversion, /hello, /livez and /global-request-stats. Every other API answers 503 with a " +
-                    "Retry-After header. It runs one job only, which reloads apps, tenants and their settings from " +
-                    "the database.";
+                    "/apiversion, /hello, /livez, /readyz and /global-request-stats. Every other API answers 503 " +
+                    "with a Retry-After header. It runs one job only, which reloads apps, tenants, their settings " +
+                    "and its signing keys from the database.";
 
     // this is a special variable that will be set to true by TestingProcessManager
     public static boolean makeConsolePrintSilent = false;
@@ -418,20 +419,25 @@ public class Main {
         AppIdentifier ofTheCore = TenantIdentifier.BASE_TENANT.toAppIdentifier();
         for (AppIdentifier app : apps) {
             if (StorageLayer.isStorageStillInitialising(this, app)) {
-                // Its keys are loaded on first use, like the loaders above do; a missing one is logged there.
+                // Its caches are loaded by the job once that storage is initialised (see SigningKeys); a missing
+                // key is told apart then, and refresh answers with a retry until then.
                 continue;
             }
             String missing = null;
             Exception notRead = null;
             try {
-                RefreshTokenKey.getInstance(app, this).getKey();
-                if (AccessTokenSigningKey.getInstance(app, this).getOrCreateAndGetSigningKeys().isEmpty()) {
+                RefreshTokenKey.getInstance(app, this).refreshKey();
+                // Fills both key caches of the app before this core serves anything, so that a request never goes
+                // to the database for them.
+                List<SigningKeys.KeyInfo> dynamicKeys = SigningKeys.getInstance(app, this).refreshFromStorage();
+                if (dynamicKeys.isEmpty()) {
                     missing = "there is no access token signing key";
                 }
             } catch (ReadOnlyModeException e) {
                 // The read-only mode guards say what is missing.
                 missing = e.getMessage();
-            } catch (StorageQueryException | StorageTransactionLogicException | TenantOrAppNotFoundException e) {
+            } catch (StorageQueryException | StorageTransactionLogicException | TenantOrAppNotFoundException |
+                     UnsupportedJWTSigningAlgorithmException e) {
                 notRead = e;
             }
             if (notRead != null) {
@@ -457,7 +463,7 @@ public class Main {
                 continue;
             }
             try {
-                if (ReadOnlyModeSigningKey.getInstance(app, this).get() == null) {
+                if (ReadOnlyModeSigningKey.getInstance(app, this).refreshFromStorage() == null) {
                     // Static sessions can still refresh. The periodic reload will pick up a missing key.
                     Logging.warn(this, app.getAsPublicTenantIdentifier(),
                             "Read-only mode: this database has no read-only mode signing key for this app, so the "

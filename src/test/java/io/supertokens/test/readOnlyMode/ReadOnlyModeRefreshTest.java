@@ -621,6 +621,152 @@ public class ReadOnlyModeRefreshTest extends ReadOnlyModeTestBase {
         stop(afterwards);
     }
 
+    @Test
+    public void aSessionThatEndsWithinTheCurrentSecondIsAskedToRetry() throws Exception {
+        TestingProcess readWrite = startProcess();
+        JsonObject session = createSession(readWrite.getProcess(), "user-ending-this-second", false);
+        String handle = handleOf(session);
+        String refreshToken = refreshTokenOf(session);
+        stop(readWrite);
+
+        runNextProcessInReadOnlyMode();
+        TestingProcess readOnly = startProcess();
+
+        // The JWT keeps its expiry in whole seconds, so a session that ends within the current second would get a
+        // token whose exp is not later than its iat: expired the moment it is issued. Set the session to end just
+        // before the next whole second, at the start of a second so that the refresh is served in the same second.
+        long startOfSecond;
+        while (true) {
+            long now = System.currentTimeMillis();
+            long second = now - (now % 1000);
+            if (now - second < 100) {
+                startOfSecond = second;
+                break;
+            }
+            Thread.sleep(10);
+        }
+        long sessionExpiry = startOfSecond + 950;
+        runSqlOnTheTestDatabase("UPDATE session_info SET expires_at = " + sessionExpiry
+                + " WHERE session_handle = '" + handle + "'");
+
+        assertRetryLater(refresh(readOnly.getProcess(), refreshToken, null, false));
+        stop(readOnly);
+    }
+
+    @Test
+    public void anAccessTokenIsNeverMintedExpiredOrPastItsSession() throws Exception {
+        io.supertokens.test.Utils.setValueInConfig("read_only_mode_access_token_validity_seconds", "30");
+        TestingProcess readWrite = startProcess();
+        JsonObject session = createSession(readWrite.getProcess(), "user-expiry-floor", false);
+        String handle = handleOf(session);
+        String refreshToken = refreshTokenOf(session);
+        stop(readWrite);
+
+        runNextProcessInReadOnlyMode();
+        TestingProcess readOnly = startProcess();
+        // A session that ends part-way through a second: the token must not be rounded up past it. Its end is set
+        // here, with the core already running, so that a slow start cannot let the session end before the refresh.
+        long sessionExpiry = System.currentTimeMillis() + 5_700;
+        runSqlOnTheTestDatabase("UPDATE session_info SET expires_at = " + sessionExpiry
+                + " WHERE session_handle = '" + handle + "'");
+        JsonObject refreshed = assertOk(refresh(readOnly.getProcess(), refreshToken, null, false)).json();
+
+        JsonObject payload = jwtPayload(accessTokenOf(refreshed));
+        long exp = payload.get("exp").getAsLong();
+        long iat = payload.get("iat").getAsLong();
+        assertTrue("exp " + exp + " is not later than iat " + iat, exp > iat);
+        long accessTokenExpiry = refreshed.getAsJsonObject("accessToken").get("expiry").getAsLong();
+        assertEquals((sessionExpiry / 1000) * 1000, accessTokenExpiry);
+        assertTrue("token ends at " + accessTokenExpiry + ", session at " + sessionExpiry,
+                accessTokenExpiry <= sessionExpiry);
+        stop(readOnly);
+    }
+
+    @Test
+    public void withTheRefreshTokenLeftOutTheClientKeepsTheTokenAReadWriteCoreRotatedTo() throws Exception {
+        io.supertokens.test.Utils.setValueInConfig("read_only_mode_returns_refresh_token", "false");
+        TestingProcess readWrite = startProcess();
+        JsonObject session = createSession(readWrite.getProcess(), "user-keeps-credentials", true);
+        String handle = handleOf(session);
+        String original = refreshTokenOf(session);
+        String antiCsrfToken = antiCsrfTokenOf(session);
+        assertNotNull(antiCsrfToken);
+        stop(readWrite);
+
+        runNextProcessInReadOnlyMode();
+        TestingProcess readOnly = startProcess();
+        JsonObject degraded = assertOk(refresh(readOnly.getProcess(), original, antiCsrfToken, true)).json();
+
+        // Only what the client already has and the new access token: the refresh token it sent and the anti-CSRF
+        // token embedded in it are left out.
+        assertEquals("OK", degraded.get("status").getAsString());
+        assertTrue(degraded.has("accessToken"));
+        assertTrue(degraded.has("session"));
+        assertFalse(degraded.has("refreshToken"));
+        assertFalse(degraded.has("antiCsrfToken"));
+        String degradedAccessToken = accessTokenOf(degraded);
+        assertTrue(jwtPayload(degradedAccessToken).has(AccessTokenInfo.DEGRADED_CLAIM));
+        assertVerifiesWithTheJwksAlone(readOnly.getProcess(), ResourceDistributor.getAppForTesting(), "localhost",
+                degradedAccessToken);
+        stop(readOnly);
+
+        // Back on a read-write core: a refresh rotates the token to a new one, and the late degraded response,
+        // carrying no refresh token, leaves a client whose SDK keeps it holding the rotated-to token. Its next
+        // refresh is a normal rotation and not token theft.
+        runNextProcessInReadWriteMode();
+        TestingProcess backToReadWrite = startProcess();
+        var readWriteAgain = backToReadWrite.getProcess();
+        assertEquals("OK", assertOk(verify(readWriteAgain, degradedAccessToken, antiCsrfToken, true, true)).json()
+                .get("status").getAsString());
+        JsonObject rotated = assertOk(refresh(readWriteAgain, original, antiCsrfToken, true)).json();
+        String rotatedRefreshToken = refreshTokenOf(rotated);
+        String rotatedAntiCsrfToken = antiCsrfTokenOf(rotated);
+        assertNotEquals(original, rotatedRefreshToken);
+        JsonObject again = assertOk(refresh(readWriteAgain, rotatedRefreshToken, rotatedAntiCsrfToken, true)).json();
+        assertEquals("OK", again.get("status").getAsString());
+        assertNotEquals(rotatedRefreshToken, refreshTokenOf(again));
+        assertNotNull(sessionRow(readWriteAgain, handle));
+        stop(backToReadWrite);
+    }
+
+    @Test
+    public void aFreshAntiCsrfTokenIsStillReturnedWhenTheRefreshTokenIsLeftOut() throws Exception {
+        io.supertokens.test.Utils.setValueInConfig("read_only_mode_returns_refresh_token", "false");
+        TestingProcess readWrite = startProcess();
+        JsonObject session = createSession(readWrite.getProcess(), "user-fresh-anti-csrf", false);
+        stop(readWrite);
+
+        runNextProcessInReadOnlyMode();
+        TestingProcess readOnly = startProcess();
+        JsonObject refreshed = assertOk(refresh(readOnly.getProcess(), refreshTokenOf(session), null, true)).json();
+
+        // The refresh token carries no anti-CSRF token, so the one the access token is minted with is fresh and the
+        // client has no other way to learn it.
+        assertEquals("OK", refreshed.get("status").getAsString());
+        assertFalse(refreshed.has("refreshToken"));
+        assertNotNull(antiCsrfTokenOf(refreshed));
+        assertTrue(jwtPayload(accessTokenOf(refreshed)).has(AccessTokenInfo.DEGRADED_CLAIM));
+        stop(readOnly);
+    }
+
+    @Test
+    public void theRefreshTokenIsReturnedByDefault() throws Exception {
+        TestingProcess readWrite = startProcess();
+        JsonObject session = createSession(readWrite.getProcess(), "user-default-fields", true);
+        String refreshToken = refreshTokenOf(session);
+        String antiCsrfToken = antiCsrfTokenOf(session);
+        stop(readWrite);
+
+        runNextProcessInReadOnlyMode();
+        TestingProcess readOnly = startProcess();
+        JsonObject refreshed = assertOk(refresh(readOnly.getProcess(), refreshToken, antiCsrfToken, true)).json();
+
+        assertEquals("OK", refreshed.get("status").getAsString());
+        assertEquals(refreshToken, refreshTokenOf(refreshed));
+        assertEquals(antiCsrfToken, antiCsrfTokenOf(refreshed));
+        stop(readOnly);
+    }
+
     private static void assertRetryLater(Response response) {
         assertEquals(response.body, 503, response.status);
         assertEquals("1", response.retryAfter);

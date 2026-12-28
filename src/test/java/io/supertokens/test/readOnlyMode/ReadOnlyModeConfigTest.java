@@ -51,6 +51,7 @@ public class ReadOnlyModeConfigTest extends ReadOnlyModeTestBase {
         assertEquals(StorageInitMode.READ_WRITE, ReadOnlyMode.storageInitMode(process.getProcess()));
         assertEquals(1800, config.getReadOnlyModeAccessTokenValidityInSeconds());
         assertEquals(1800 * 1000L, config.getReadOnlyModeAccessTokenValidityInMillis());
+        assertTrue(config.isReadOnlyModeReturnsRefreshToken());
 
         stop(process);
     }
@@ -61,6 +62,7 @@ public class ReadOnlyModeConfigTest extends ReadOnlyModeTestBase {
         stop(startProcess());
         Utils.setValueInConfig("read_only_mode", "true");
         Utils.setValueInConfig("read_only_mode_access_token_validity_seconds", "90");
+        Utils.setValueInConfig("read_only_mode_returns_refresh_token", "false");
 
         TestingProcess process = startProcess();
 
@@ -70,6 +72,7 @@ public class ReadOnlyModeConfigTest extends ReadOnlyModeTestBase {
         assertEquals(StorageInitMode.READ_ONLY, ReadOnlyMode.storageInitMode(process.getProcess()));
         assertEquals(90, config.getReadOnlyModeAccessTokenValidityInSeconds());
         assertEquals(90 * 1000L, config.getReadOnlyModeAccessTokenValidityInMillis());
+        assertFalse(config.isReadOnlyModeReturnsRefreshToken());
 
         stop(process);
     }

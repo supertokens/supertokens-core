@@ -23,7 +23,9 @@ import io.supertokens.multitenancy.MultitenancyHelper;
 import io.supertokens.pluginInterface.multitenancy.TenantIdentifier;
 import io.supertokens.pluginInterface.opentelemetry.WithinOtelSpan;
 import io.supertokens.readOnlyMode.ReadOnlyMode;
+import io.supertokens.session.refreshToken.RefreshTokenKey;
 import io.supertokens.signingkeys.ReadOnlyModeSigningKey;
+import io.supertokens.signingkeys.SigningKeys;
 import io.supertokens.storageLayer.StorageLayer;
 
 public class SyncCoreConfigWithDb extends CronTask {
@@ -79,5 +81,11 @@ public class SyncCoreConfigWithDb extends CronTask {
         // rotating it (withdrawn or replaced by hand), so a running core reads it again here, as it reads the rest
         // of what other cores or an operator may have changed.
         ReadOnlyModeSigningKey.readAgainWhereDue(main);
+        if (ReadOnlyMode.isEnabled(main)) {
+            // A request of a core in read-only mode never goes to the database for its signing keys, so this job
+            // is what fills the caches that are not there yet and what notices a rotation of the dynamic keys.
+            SigningKeys.readAgainWhereDue(main);
+            RefreshTokenKey.readAgainWhereDue(main);
+        }
     }
 }

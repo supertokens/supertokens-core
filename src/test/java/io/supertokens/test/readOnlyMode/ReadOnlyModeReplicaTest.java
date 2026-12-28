@@ -34,6 +34,7 @@ import org.junit.Test;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 
@@ -63,7 +64,7 @@ public class ReadOnlyModeReplicaTest extends ReadOnlyModeTestBase {
         TestingProcess readWrite = startProcess();
         JsonObject session = createSession(readWrite.getProcess(), "user-on-the-primary", false);
         stop(readWrite);
-        awaitReplica();
+        awaitReplicaToReplayThePrimary();
 
         runNextProcessInReadOnlyModeOn(STANDBY_HOST, STANDBY_PORT);
         TestingProcess readOnly = startProcess();
@@ -83,6 +84,7 @@ public class ReadOnlyModeReplicaTest extends ReadOnlyModeTestBase {
     public void aSessionTheReplicaHasNotReceivedYetIsAThingToRetryNotARejection() throws Exception {
         TestingProcess readWrite = startProcess();
         JsonObject session;
+        awaitReplicaToReplayThePrimary();
         onTheReplica("SELECT pg_wal_replay_pause()");
         try {
             // Written on the primary, and held back from the replica.
@@ -113,6 +115,7 @@ public class ReadOnlyModeReplicaTest extends ReadOnlyModeTestBase {
         TestingProcess readWrite = startProcess();
         enableMultitenancy(readWrite.getProcess());
         JsonObject session;
+        awaitReplicaToReplayThePrimary();
         onTheReplica("SELECT pg_wal_replay_pause()");
         try {
             Multitenancy.addNewOrUpdateAppOrTenant(readWrite.getProcess(),
@@ -158,31 +161,56 @@ public class ReadOnlyModeReplicaTest extends ReadOnlyModeTestBase {
         }
     }
 
-    // Waits until the replica has replayed everything it received of the write-ahead log.
-    private static void awaitReplica() throws Exception {
-        String url = "jdbc:postgresql://" + STANDBY_HOST + ":" + STANDBY_PORT + "/postgres";
-        try (Connection con = DriverManager.getConnection(url, DatabaseTestHelper.getUser(),
-                DatabaseTestHelper.getPassword()); Statement statement = con.createStatement()) {
-            for (int attempt = 0; attempt < 600; attempt++) {
-                try (ResultSet result = statement.executeQuery(
-                        "SELECT pg_is_in_recovery() AND pg_last_wal_replay_lsn() = pg_last_wal_receive_lsn()")) {
+    // A core's start-up writes the schema, the base tenant and the keys, and they reach the replica asynchronously.
+    // Pausing the replica's replay before it has them would hold that setup back, and a read-only core started next
+    // would find a replica without the schema or the keys it needs. So wait until the replica has replayed
+    // everything the primary had flushed when the barrier was taken. How long that takes is a property of the
+    // machine and not of the core: a replica on a busy disk can be minutes behind, so it is given five minutes.
+    private static void awaitReplicaToReplayThePrimary() throws Exception {
+        String lsn;
+        String primaryUrl = "jdbc:postgresql://" + DatabaseTestHelper.getHost() + ":" + DatabaseTestHelper.getPort()
+                + "/postgres";
+        try (Connection con = DriverManager.getConnection(primaryUrl, DatabaseTestHelper.getUser(),
+                DatabaseTestHelper.getPassword()); Statement statement = con.createStatement();
+             ResultSet result = statement.executeQuery("SELECT pg_current_wal_flush_lsn()")) {
+            result.next();
+            lsn = result.getString(1);
+        }
+        String standbyUrl = "jdbc:postgresql://" + STANDBY_HOST + ":" + STANDBY_PORT + "/postgres";
+        String whereItStops = "";
+        try (Connection con = DriverManager.getConnection(standbyUrl, DatabaseTestHelper.getUser(),
+                DatabaseTestHelper.getPassword());
+             PreparedStatement statement = con.prepareStatement(
+                     "SELECT pg_is_in_recovery() AND pg_last_wal_replay_lsn() >= ?::pg_lsn")) {
+            statement.setString(1, lsn);
+            for (int attempt = 0; attempt < 300; attempt++) {
+                try (ResultSet result = statement.executeQuery()) {
                     if (result.next() && result.getBoolean(1)) {
                         return;
                     }
                 }
-                Thread.sleep(100);
+                Thread.sleep(1000);
+            }
+            // For the failure: whether the replay is paused, and how far the replica got.
+            try (Statement probe = con.createStatement(); ResultSet result = probe.executeQuery(
+                    "SELECT pg_is_wal_replay_paused(), pg_last_wal_replay_lsn(), pg_last_wal_receive_lsn()")) {
+                result.next();
+                whereItStops = " (paused: " + result.getBoolean(1) + ", replayed up to " + result.getString(2)
+                        + ", received up to " + result.getString(3) + ")";
             }
         }
-        throw new AssertionError("the replica did not catch up");
+        throw new AssertionError("the replica did not replay the primary's write-ahead log up to LSN " + lsn
+                + whereItStops);
     }
 
     private interface Check {
         boolean holds() throws Exception;
     }
 
-    // Polls every 100 ms for up to 15 s.
+    // Polls every 100 ms for up to a minute: after the replay is resumed the replica has to replay what the test
+    // wrote, and then the core has to read it, and both can be slow on a loaded machine.
     private static boolean await(Check condition) throws Exception {
-        for (int attempt = 0; attempt < 150; attempt++) {
+        for (int attempt = 0; attempt < 600; attempt++) {
             if (condition.holds()) {
                 return true;
             }

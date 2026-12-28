@@ -22,6 +22,7 @@ import io.supertokens.webserver.api.core.GlobalRequestStatsAPI;
 import io.supertokens.webserver.api.core.HelloAPI;
 import io.supertokens.webserver.api.core.JWKSPublicAPI;
 import io.supertokens.webserver.api.core.LivezAPI;
+import io.supertokens.webserver.api.core.ReadyzAPI;
 import io.supertokens.webserver.api.session.RefreshSessionAPI;
 import org.junit.Test;
 import org.reflections.Reflections;
@@ -45,6 +46,7 @@ public class ReadOnlyModeApiGateTest {
             RefreshSessionAPI.class.getName(),
             HelloAPI.class.getName(),
             LivezAPI.class.getName(),
+            ReadyzAPI.class.getName(),
             JWKSPublicAPI.class.getName(),
             ApiVersionAPI.class.getName(),
             GlobalRequestStatsAPI.class.getName()));

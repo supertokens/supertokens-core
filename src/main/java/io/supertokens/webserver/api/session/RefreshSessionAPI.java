@@ -26,6 +26,7 @@ import io.supertokens.exceptions.TokenTheftDetectedException;
 import io.supertokens.exceptions.UnauthorisedException;
 import io.supertokens.jwt.exceptions.UnsupportedJWTSigningAlgorithmException;
 import io.supertokens.output.Logging;
+import io.supertokens.readOnlyMode.ReadOnlyMode;
 import io.supertokens.pluginInterface.RECIPE_ID;
 import io.supertokens.pluginInterface.exceptions.StorageQueryException;
 import io.supertokens.pluginInterface.exceptions.StorageTransactionLogicException;
@@ -133,6 +134,16 @@ public class RefreshSessionAPI extends WebserverAPI {
 
             if (version.greaterThanOrEqualTo(SemVer.v2_21)) {
                 result.remove("idRefreshToken");
+            }
+
+            // A read-only core does not rotate the refresh token, so it serves the one it was given. A backend
+            // whose SDK leaves the client's credentials alone when a refresh response carries none can be spared a
+            // late degraded response undoing a rotation a read-write core made in the meantime: it sets
+            // read_only_mode_returns_refresh_token to false, and the refresh token is left out here, as is the
+            // anti-CSRF token the client already has (see Session.refreshSessionReadOnly).
+            if (ReadOnlyMode.isEnabled(main)
+                    && !Config.getBaseConfig(main).isReadOnlyModeReturnsRefreshToken()) {
+                result.remove("refreshToken");
             }
 
             if (version.lesserThan(SemVer.v3_0)) {
