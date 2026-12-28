@@ -562,7 +562,6 @@ public class EEFeatureFlag implements io.supertokens.featureflag.EEFeatureFlagIn
             return enabledFeatures.toArray(EE_FEATURES[]::new);
         } catch (JWTVerificationException e) {
             ProcessState.getInstance(main).addState(ProcessState.PROCESS_STATE.INVALID_LICENSE_KEY, null);
-            Logging.debug(main, appIdentifier.getAsPublicTenantIdentifier(), "Invalid license key: " + licenseKey);
             Logging.error(main, appIdentifier.getAsPublicTenantIdentifier(), "Invalid license key", false, e);
             throw new InvalidLicenseKeyException(e);
         } catch (InvalidKeySpecException | NoSuchAlgorithmException e) {
@@ -576,7 +575,7 @@ public class EEFeatureFlag implements io.supertokens.featureflag.EEFeatureFlagIn
             TenantOrAppNotFoundException {
         try {
             Logging.debug(main, appIdentifier.getAsPublicTenantIdentifier(),
-                    "Making API call to server with licenseKey: " + licenseKey);
+                    "Making API call to server with license key");
             JsonObject json = new JsonObject();
             KeyValueInfo info = Telemetry.getTelemetryId(main, this.appIdentifier);
             String telemetryId = info == null ? null : info.value;
